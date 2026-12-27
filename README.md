@@ -1,0 +1,84 @@
+# Pack Spec Check
+
+Check an npm tarball before publishing it. A dependency that works inside
+a monorepo can still point to a local file or an unresolved workspace
+when a consumer installs the package. A second manifest inside a build
+directory can have different dependency values from the root manifest.
+See [Module Federation #4603](https://github.com/module-federation/core/issues/4603)
+and [npm #8181](https://github.com/npm/cli/issues/8181).
+
+## Run
+
+Download and extract the source ZIP from Releases. Copy
+`pack_spec_check.py` anywhere. Use Python 3.9+ with the standard library.
+The scanner reads the gzip tarball directly. It does not install packages,
+extract files, execute scripts or access the network.
+
+```sh
+python pack_spec_check.py example-1.0.0.tgz
+python pack_spec_check.py example-1.0.0.tgz --nested --json
+python pack_spec_check.py example-1.0.0.tgz --allow-bundled-files
+```
+
+Use the artifact from your actual release process. To try a controlled
+failure, save this as `package.json` in an empty folder.
+
+```json
+{"name":"spec-fixture","version":"1.0.0","dependencies":{"dep-fixture":"workspace:*"}}
+```
+
+Run `npm pack --offline --ignore-scripts` in that folder. Then run
+`python path/to/pack_spec_check.py spec-fixture-1.0.0.tgz` with the
+actual path to your copy. Expect exit 1 and output like this.
+
+```text
+'package/package.json' dependencies 'dep-fixture' workspace bundle-declared=False adjacent-manifest=False
+Manifests: 1 Checked: 1 Allowed: 0 Findings: 1
+```
+
+Review the packing step. Use a release process that rewrites workspace
+references to published versions, or remove unintended manifests from
+the artifact. Repack and test in a clean consumer project.
+
+## What the report means
+
+* By default the scanner checks `package/package.json`. Add `--nested`
+  to include all nested package.json files, including examples and bundled
+  packages. Some may be irrelevant to consumer installs.
+* Each string in dependencies, optionalDependencies and peerDependencies
+  is checked independently. Development dependencies are ignored.
+  Findings cover workspace:, catalog:, link:, portal:, patch:, file:,
+  common local path forms and bare .tgz, .tar.gz and .tar names.
+  Registry ranges, Git references and remote URLs are outside scope.
+  Classification uses spelling, so ambiguous shorthand can be misclassified.
+* JSON includes manifest and checked counts, allowed count and findings.
+  Each finding gives the manifest path, field, dependency name, kind,
+  bundle declaration and presence of an adjacent
+  `node_modules/<dependency>/package.json`. Raw dependency values are
+  omitted. Names, paths and error diagnostics may still be sensitive.
+* Exit 0 means no remaining findings, 1 means review findings and 2
+  means a usage or inspection error. A finding alone cannot predict
+  installation failure. This tool does not resolve the dependency graph.
+
+## Intentional bundles
+
+With npm 11.16.0 on Windows, offline installation of a synthetic tarball
+failed with ENOENT for a missing local file dependency. Including the
+dependency in the bundle allowed the same reference to install.
+Use `--allow-bundled-files` to skip file: entries in dependencies and
+optionalDependencies when both a bundle declaration and the adjacent
+manifest are present. The skipped count appears as `allowed`. The check
+recognizes bundleDependencies and bundledDependencies, including boolean
+true. Manifest presence does not establish package identity, completeness
+or compatibility. Hoisted copies are not inferred.
+
+## Limits and tests
+
+Use trusted npm pack output with canonical package/ paths. The scanner
+rejects duplicate manifest paths, links at manifest paths and duplicate
+JSON keys in selected manifests. Limits include 100,000 entries, a 512 MiB
+archive offset, 1 MiB per selected manifest and 16 MiB total selected
+manifest bytes. Apply external resource limits for untrusted input.
+
+Run `python -m unittest -v` from the source directory. Tested on Windows
+with Python 3.9, 3.11, 3.12 and 3.14. MIT license.

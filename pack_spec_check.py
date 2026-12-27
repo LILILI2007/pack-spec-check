@@ -1,0 +1,132 @@
+"""Find local dependency references in packed npm manifests."""
+import argparse
+import gzip
+import json
+import re
+import sys
+import tarfile
+import zlib
+
+
+ROOT = "package/package.json"
+FIELDS = ("dependencies", "optionalDependencies", "peerDependencies")
+MAX_MANIFEST = 2 ** 20
+MAX_TOTAL = 16 * MAX_MANIFEST
+
+
+def classify(spec):
+    value = spec.strip()
+    for protocol in ("workspace", "catalog", "link", "portal", "file", "patch"):
+        if value.lower().startswith(protocol + ":"):
+            return protocol
+    if (value in (".", "..", "~") or value.startswith(("./", "../", "~/", "/", "\\", ".\\", "..\\"))
+            or re.match(r"^[A-Za-z]:[/\\]", value)):
+        return "path"
+    if ":" not in value and value.lower().endswith((".tgz", ".tar.gz", ".tar")):
+        return "archive"
+    return None
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def inspect_archive(filename, nested=False, allow_bundled_files=False):
+    manifests = {}
+    paths = set()
+    total = 0
+    with gzip.open(filename, "rb") as data, tarfile.open(fileobj=data, mode="r|") as tar:
+        for count, member in enumerate(tar, 1):
+            if count > 100000 or member.offset_data + member.size > 512 * 1024 ** 2:
+                raise ValueError("archive limit exceeded")
+            name = member.name
+            if not name.endswith("/package.json"):
+                continue
+            if not name.startswith("package/") or "\\" in name or any(
+                    part in ("", ".", "..") for part in name.split("/")):
+                raise ValueError("noncanonical manifest path")
+            if name in paths or not member.isfile():
+                raise ValueError("duplicate or non-file manifest")
+            paths.add(name)
+            if name != ROOT and not nested:
+                continue
+            total += member.size
+            if member.size > MAX_MANIFEST or total > MAX_TOTAL:
+                raise ValueError("manifest limit exceeded")
+            with tar.extractfile(member) as stream:
+                try:
+                    obj = json.loads(stream.read().decode("utf-8-sig"), object_pairs_hook=unique)
+                except (ValueError, RecursionError) as exc:
+                    raise ValueError("invalid or duplicate-key JSON in " + name) from exc
+            if not isinstance(obj, dict):
+                raise ValueError("expected object in " + name)
+            manifests[name] = obj
+        # Read through the gzip trailer even if tar stopped at a zero block.
+        while data.read(65536):
+            if data.tell() > 512 * 1024 ** 2:
+                raise ValueError("archive limit exceeded")
+    if ROOT not in manifests:
+        raise ValueError("missing " + ROOT)
+    rows = []
+    checked = 0
+    allowed = 0
+    for name, obj in sorted(manifests.items()):
+        folder = name.rsplit("/", 1)[0]
+        bundles = obj.get("bundleDependencies", obj.get("bundledDependencies", []))
+        if not isinstance(bundles, (list, bool)):
+            raise ValueError("invalid bundle declaration in " + name)
+        for field in FIELDS:
+            deps = obj.get(field, {})
+            if not isinstance(deps, dict):
+                raise ValueError("expected dependency map in " + name)
+            for dep, spec in sorted(deps.items()):
+                if not isinstance(spec, str):
+                    raise ValueError("expected dependency string in " + name)
+                checked += 1
+                kind = classify(spec)
+                if not kind:
+                    continue
+                declared = (field != "peerDependencies" if bundles is True
+                            else isinstance(bundles, list) and dep in bundles)
+                present = f"{folder}/node_modules/{dep}/package.json" in paths
+                if (allow_bundled_files and declared and present and kind == "file"
+                        and field != "peerDependencies"):
+                    allowed += 1
+                    continue
+                rows.append(dict(manifest=name, field=field, dependency=dep,
+                                 kind=kind, bundle_declared=declared, adjacent_manifest=present))
+    return dict(manifests=len(manifests), checked=checked, allowed=allowed, findings=rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", help="npm pack .tgz")
+    parser.add_argument("--nested", action="store_true", help="also inspect nested package.json files")
+    parser.add_argument("--allow-bundled-files", action="store_true",
+                        help="allow declared file: bundles with an adjacent dependency manifest")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    try:
+        report = inspect_archive(args.archive, args.nested, args.allow_bundled_files)
+    except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError) as error:
+        print(ascii(str(error)), file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for row in report["findings"]:
+            print(ascii(row["manifest"]), row["field"], ascii(row["dependency"]), row["kind"],
+                  "bundle-declared=" + str(row["bundle_declared"]),
+                  "adjacent-manifest=" + str(row["adjacent_manifest"]))
+        print("Manifests:", report["manifests"], "Checked:", report["checked"],
+              "Allowed:", report["allowed"], "Findings:", len(report["findings"]))
+    return int(bool(report["findings"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
