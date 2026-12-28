@@ -4,6 +4,7 @@ from collections import deque
 import gzip
 import json
 import re
+from urllib.parse import unquote
 import sys
 import tarfile
 import zlib
@@ -137,8 +138,63 @@ def check_bins(obj, issues, rows):
     return len(commands)
 
 
+LINK = re.compile(r"(?<!\\)\[[^\[\]\n]*\]\(([^()\s<>]+)\)")
+
+
+def iter_skill_links(text):
+    fence = None
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.lstrip()
+        if fence:
+            tail = stripped.rstrip()
+            if tail.startswith(fence) and not tail.strip(fence[0]):
+                fence = None
+            continue
+        opening = re.match(r"`{3,}|~{3,}", stripped)
+        if opening:
+            fence = opening.group()
+            continue
+        # Preserve brackets around labels containing inline code.
+        visible = re.sub(r"`+[^`]*`+", "_", line)
+        for match in LINK.finditer(visible):
+            target = re.split(r"[?#]", match[1], 1)[0]
+            if target.startswith("/") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:", target):
+                continue
+            path = unquote(target, errors="strict")
+            if path.lower().endswith(".md") and "\\" not in path:
+                yield number, path
+
+
+def check_skills(docs, files, rows):
+    checked = 0
+    for source, text in sorted(docs.items()):
+        for number, path in iter_skill_links(text):
+            checked += 1
+            if checked > 20000:
+                raise ValueError("skill link limit exceeded")
+            parts = source.split("/")[:-1]
+            for part in path.split("/"):
+                if part == "..":
+                    if len(parts) == 1:
+                        kind = "outside-package"
+                        break
+                    parts.pop()
+                elif part not in ("", "."):
+                    parts.append(part)
+            else:
+                if files.get("/".join(parts)):
+                    continue
+                kind = "missing-skill-doc"
+            rows.append(dict(source=source, line=number, field="skill-link",
+                             target=path, kind=kind))
+    return checked
+
+
 def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
-                    bundle_tree=False, node_bins=False):
+                    bundle_tree=False, node_bins=False, skill_links=False):
+    files = {}
+    docs = {}
+    doc_bytes = 0
     issues = {}
     manifests = {}
     paths = set()
@@ -148,11 +204,25 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
             if count > 100000 or member.offset_data + member.size > 512 * 1024 ** 2:
                 raise ValueError("archive limit exceeded")
             name = member.name
+            is_doc = skill_links and re.fullmatch(r"package/skills/[^/]+/.+\.[mM][dD]", name)
+            if skill_links:
+                if name in files:
+                    raise ValueError("duplicate archive path")
+                files[name] = member.isfile()
+            if is_doc:
+                doc_bytes += member.size
+                if not member.isfile() or member.size > MAX_MANIFEST or doc_bytes > MAX_TOTAL:
+                    raise ValueError("invalid or oversized skill document")
+                with tar.extractfile(member) as stream:
+                    raw = stream.read()
+                docs[name] = raw.decode("utf-8-sig")
             if node_bins:
                 if name in issues:
                     raise ValueError("duplicate archive path")
                 if not member.isfile():
                     issues[name] = "non-file-bin"
+                elif is_doc:
+                    issues[name] = bin_issue(raw[:64])
                 elif name.endswith("/package.json"):
                     issues[name] = "manifest-bin"
                 else:
@@ -225,6 +295,9 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
             report.update(bundle_packages=packages, bundle_edges=edges)
     if node_bins:
         report["bins_checked"] = check_bins(manifests[ROOT], issues, rows)
+    if skill_links:
+        report["skill_documents"] = len(docs)
+        report["skill_links_checked"] = check_skills(docs, files, rows)
     return report
 
 
@@ -240,11 +313,13 @@ def main():
                         help="also require transitive dependencies of root bundles in the archive")
     parser.add_argument("--node-bins", action="store_true",
                         help="require the standard env node shebang in root bin targets")
+    parser.add_argument("--skill-links", action="store_true",
+                        help="check relative Markdown document links under skills/<name>/")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
         report = inspect_archive(args.archive, args.nested, args.allow_bundled_files,
-                                 args.check_bundles, args.bundle_tree, args.node_bins)
+                                 args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2
@@ -252,12 +327,17 @@ def main():
         print(json.dumps(report, indent=2))
     else:
         for row in report["findings"]:
+            if row["field"] == "skill-link":
+                print(ascii(row["source"]), row["line"], ascii(row["target"]), row["kind"])
+                continue
             if row["field"] == "bin":
                 print("bin", ascii(row["command"]), ascii(row["target"]), row["kind"])
                 continue
             print(ascii(row["manifest"]), row["field"], ascii(row["dependency"]), row["kind"],
                   "bundle-declared=" + str(row["bundle_declared"]),
                   "adjacent-manifest=" + str(row["adjacent_manifest"]))
+        if args.skill_links:
+            print("Skill documents:", report["skill_documents"], "Links:", report["skill_links_checked"])
         if args.node_bins:
             print("Root bins checked:", report["bins_checked"])
         if args.bundle_tree:

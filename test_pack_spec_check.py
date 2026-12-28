@@ -32,6 +32,43 @@ class Packed(unittest.TestCase):
         self.assertNotIn(b"Traceback", proc.stderr)
         return proc.stdout
 
+    def test_skill_reference_depth(self):
+        src = 'package/skills/db/references/a.md'
+        self.write((scan.ROOT, {}), (src, b'\n[ok](b.md) [wrong](references/b.md)'),
+                   ('package/skills/db/references/b.md', b''))
+        self.run_cli(0)
+        result = json.loads(self.run_cli(1, '--skill-links', '--json'))
+        self.assertEqual(result['skill_links_checked'], 2)
+        self.assertEqual(result['findings'], [dict(source=src, line=2, target='references/b.md',
+                                                   field='skill-link', kind='missing-skill-doc')])
+
+    def test_skill_escapes(self):
+        self.write((scan.ROOT, {}), ('package/skills/a/SKILL.md',
+                                    b'[x](%2E%2E/../../package/y.md)'), ('package/y.md', b''))
+        self.assertIn(b'outside-package', self.run_cli(1, '--skill-links'))
+
+    def test_skill_code_and_remote(self):
+        self.write((scan.ROOT, {}), ('package/skills/a/SKILL.md',
+                   b'`[x](a.md)` [remote](https://host/m.md) [root](/r.md)\n'
+                   b'~~~md\n[x](a.md)\n~~~\n[title](#a.md)\n```\n[x](y.md)\n```'))
+        self.assertIn(b'Links: 0', self.run_cli(0, '--skill-links'))
+
+    def test_skill_bin_same_stream(self):
+        self.write(('package/docs/a b.md', b'[out](bad.md)'),
+                   ('package/skills/a/SKILL.md', b'#!/usr/bin/env node\n[`doc`](../../docs/a%20b.md?q#s)'),
+                   (scan.ROOT, {'bin': {'a': 'skills/a/SKILL.md'}}))
+        self.assertIn(b'Skill documents: 1 Links: 1', self.run_cli(0, '--skill-links', '--node-bins'))
+
+    def test_skill_invalid(self):
+        for content in (b'\xff', b'a' * (scan.MAX_MANIFEST + 1), b'[a](a.md) ' * 20001):
+            self.write((scan.ROOT, {}), ('package/skills/a/SKILL.md', content))
+            self.run_cli(0)
+            self.run_cli(2, '--skill-links')
+
+    def test_skill_no_documents(self):
+        self.write((scan.ROOT, {}), ('package/other/SKILL.md', b'[a](b.md)'))
+        self.assertIn(b'Skill documents: 0 Links: 0', self.run_cli(0, '--skill-links'))
+
     def test_node_bins_reverse_order(self):
         self.write(("package/bin/start", b"#!/usr/bin/env node\r\n"),
                    (scan.ROOT, {"bin": {"a": "bin/start", "b": "./bin/start"}}))

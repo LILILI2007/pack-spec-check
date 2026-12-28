@@ -206,6 +206,32 @@ LF, CRLF and end of file are accepted. CRLF worked in the tested npm
   zero checks. Nested commands and directories.bin are outside scope.
   Passing does not verify script syntax, permissions or runtime behavior.
 
+## Check packaged skill documentation
+
+```sh
+python pack_spec_check.py example-1.0.0.tgz --skill-links --json
+```
+
+A link can work in the repository while npm excludes its target.
+See [ae-cli #1](https://github.com/ThinkingAIAgenticEngine/ae-cli/issues/1).
+Check `skill_documents` and `skill_links_checked` for coverage. Zero is
+allowed. Each finding gives the archive source, one-based line and decoded
+target. For example, from `skills/db/SKILL.md`, `[help](../../docs/db.md)`
+requires a regular file at `package/docs/db.md`. For `missing-skill-doc`,
+check path case, directory depth and npm file selection. For
+`outside-package`, move the document inside the package or use a public URL.
+
+This lightweight check scans UTF-8 Markdown under `package/skills/<name>/`
+including nested reference pages. It checks simple single-line inline
+relative links and images ending in .md, ignoring queries and fragments.
+Simple code spans and fenced examples are skipped. Absolute URLs, root
+paths, reference-style links, titles, parentheses in destinations, HTML
+and anchor validation are outside scope. Complex Markdown, comments and
+indented examples can cause missed or extra findings. No check for a
+missing skill directory or for installers that copy only part of the package.
+Use canonical archives with unique paths. Limits are 1 MiB per skill
+document, 16 MiB across documents and 20,000 checked links.
+
 ## Limits and tests
 
 Use trusted npm pack output with canonical package/ paths. The scanner
