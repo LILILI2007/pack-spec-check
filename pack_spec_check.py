@@ -104,8 +104,42 @@ def check_tree(names, manifests, rows):
     return len(seen), edges
 
 
+def bin_issue(header):
+    if not header:
+        return "empty-bin"
+    if header.startswith(b"\xef\xbb\xbf"):
+        return "bin-bom"
+    if not header.startswith(b"#!"):
+        return "missing-shebang"
+    if not re.match(rb"^#!/usr/bin/env node(?:\r?\n|\Z)", header):
+        return "other-shebang"
+    return None
+
+
+def check_bins(obj, issues, rows):
+    commands = obj.get("bin", {})
+    if isinstance(commands, str):
+        name = obj.get("name")
+        validate_name(name)
+        commands = {name.split("/")[-1]: commands}
+    if not isinstance(commands, dict):
+        raise ValueError("invalid bin declaration")
+    for command, path in sorted(commands.items()):
+        if not command or not isinstance(path, str):
+            raise ValueError("invalid bin entry")
+        path = path[2:] if path.startswith("./") else path
+        if any(p in ("", ".", "..") for p in path.split("/")) or re.search(r"[\\:\x00]", path):
+            raise ValueError("noncanonical bin target")
+        issue = issues.get("package/" + path, "missing-bin")
+        if issue:
+            rows.append(dict(manifest=ROOT, field="bin", command=command,
+                             target=path, kind=issue))
+    return len(commands)
+
+
 def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
-                    bundle_tree=False):
+                    bundle_tree=False, node_bins=False):
+    issues = {}
     manifests = {}
     paths = set()
     total = 0
@@ -114,6 +148,16 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
             if count > 100000 or member.offset_data + member.size > 512 * 1024 ** 2:
                 raise ValueError("archive limit exceeded")
             name = member.name
+            if node_bins:
+                if name in issues:
+                    raise ValueError("duplicate archive path")
+                if not member.isfile():
+                    issues[name] = "non-file-bin"
+                elif name.endswith("/package.json"):
+                    issues[name] = "manifest-bin"
+                else:
+                    with tar.extractfile(member) as stream:
+                        issues[name] = bin_issue(stream.read(64))
             if not name.endswith("/package.json"):
                 continue
             if not name.startswith("package/") or "\\" in name or any(
@@ -179,6 +223,8 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
         if bundle_tree:
             packages, edges = check_tree(names, manifests, rows)
             report.update(bundle_packages=packages, bundle_edges=edges)
+    if node_bins:
+        report["bins_checked"] = check_bins(manifests[ROOT], issues, rows)
     return report
 
 
@@ -192,11 +238,13 @@ def main():
                         help="check root bundle declarations for missing package manifests")
     parser.add_argument("--bundle-tree", action="store_true",
                         help="also require transitive dependencies of root bundles in the archive")
+    parser.add_argument("--node-bins", action="store_true",
+                        help="require the standard env node shebang in root bin targets")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
         report = inspect_archive(args.archive, args.nested, args.allow_bundled_files,
-                                 args.check_bundles, args.bundle_tree)
+                                 args.check_bundles, args.bundle_tree, args.node_bins)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2
@@ -204,9 +252,14 @@ def main():
         print(json.dumps(report, indent=2))
     else:
         for row in report["findings"]:
+            if row["field"] == "bin":
+                print("bin", ascii(row["command"]), ascii(row["target"]), row["kind"])
+                continue
             print(ascii(row["manifest"]), row["field"], ascii(row["dependency"]), row["kind"],
                   "bundle-declared=" + str(row["bundle_declared"]),
                   "adjacent-manifest=" + str(row["adjacent_manifest"]))
+        if args.node_bins:
+            print("Root bins checked:", report["bins_checked"])
         if args.bundle_tree:
             print("Bundle packages:", report["bundle_packages"], "Required edges:", report["bundle_edges"])
         if args.check_bundles or args.bundle_tree:

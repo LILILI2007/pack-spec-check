@@ -176,6 +176,36 @@ recognizes bundleDependencies and bundledDependencies, including boolean
 true. Manifest presence does not establish package identity, completeness
 or compatibility. Hoisted copies are not inferred.
 
+## Check packed Node commands
+
+Build tools can change the first bytes of a command before packing.
+See this [MCP server startup report](https://github.com/Markgatcha/universal-mcp-toolkit/issues/18)
+for a missing interpreter line. In a local test, a UTF-8 BOM before
+the shebang passed publint 0.3.25 in strict mode but caused a syntax
+error in Node 24.18.0 after installation.
+
+```sh
+python pack_spec_check.py example-1.0.0.tgz --node-bins --json
+```
+
+Use this opt-in policy for packages whose root package.json declares
+Node commands in `bin` (string or object). Each target must be a regular
+file beginning at byte zero with the exact line `#!/usr/bin/env node`.
+LF, CRLF and end of file are accepted. CRLF worked in the tested npm
+11.16.0 Windows installation. Prefer LF for direct Unix execution.
+
+* Fix `bin-bom`, `empty-bin` or `missing-shebang` in generated files
+  before packing. Check build output and package file selection for
+  `missing-bin`. Links and manifest targets report `non-file-bin` and
+  `manifest-bin` respectively.
+* Other interpreters and custom flags produce `other-shebang`. Those
+  commands can be valid outside this policy. Duplicate archive paths
+  and noncanonical targets are input errors in this mode.
+* JSON includes `bins_checked` and each bin finding has `command`,
+  `target`, `manifest`, `field` and `kind`. No bin declaration means
+  zero checks. Nested commands and directories.bin are outside scope.
+  Passing does not verify script syntax, permissions or runtime behavior.
+
 ## Limits and tests
 
 Use trusted npm pack output with canonical package/ paths. The scanner

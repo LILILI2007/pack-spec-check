@@ -32,6 +32,46 @@ class Packed(unittest.TestCase):
         self.assertNotIn(b"Traceback", proc.stderr)
         return proc.stdout
 
+    def test_node_bins_reverse_order(self):
+        self.write(("package/bin/start", b"#!/usr/bin/env node\r\n"),
+                   (scan.ROOT, {"bin": {"a": "bin/start", "b": "./bin/start"}}))
+        obj = json.loads(self.run_cli(0, "--node-bins", "--json"))
+        self.assertEqual(obj["bins_checked"], 2)
+
+    def test_node_bins_string(self):
+        self.write((scan.ROOT, {"name": "@scope/test", "bin": "./cli.cjs"}))
+        self.run_cli(0)
+        row, = json.loads(self.run_cli(1, "--node-bins", "--json"))["findings"]
+        self.assertEqual((row["command"], row["target"], row["kind"]),
+                         ("test", "cli.cjs", "missing-bin"))
+
+    def test_node_bins_bom(self):
+        self.write((scan.ROOT, {"bin": {"demo": "x"}}),
+                   ("package/x", b"\xef\xbb\xbf#!/usr/bin/env node\n"))
+        self.assertIn(b"bin-bom", self.run_cli(1, "--node-bins"))
+
+    def test_node_bins_other(self):
+        for data, result in [(b"", "empty-bin"), (b"//hi", "missing-shebang"),
+                             (b"\n#!/usr/bin/env node", "missing-shebang"),
+                             (b"#!/usr/bin/env nodejs\n", "other-shebang")]:
+            self.write((scan.ROOT, {"bin": {"a": "x"}}), ("package/x", data))
+            self.assertIn(result.encode(), self.run_cli(1, "--node-bins"))
+
+    def test_node_bins_bad(self):
+        for target in ("../x", "/x", "C:/x", "x\\y", "a//b", "", 2):
+            self.write((scan.ROOT, {"bin": {"test": target}}))
+            self.run_cli(2, "--node-bins")
+
+    def test_node_bins_duplicate(self):
+        self.write((scan.ROOT, {"bin": {"run": "cli"}}),
+                   ("package/cli", b"#!/usr/bin/env node\n"), ("package/cli", b""))
+        self.run_cli(2, "--node-bins")
+
+    def test_node_bins_no_commands(self):
+        self.write((scan.ROOT, {}), ("package/lib/package.json", {"bin": {"a": "b"}}))
+        self.assertIn(b"Root bins checked: 0", self.run_cli(0, "--nested", "--node-bins"))
+
+
     def test_clean(self):
         self.write((scan.ROOT, {"dependencies": {"a": "^1", "b": "npm:foo@1",
                     "c": "https://example.org/data.tgz", "d": "org/repo"},
