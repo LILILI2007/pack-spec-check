@@ -90,6 +90,48 @@ If a dependency is intentionally external, correct the bundle declaration.
 * Missing bundles and local references are separate findings. A missing
   file: bundle can produce both, even with --allow-bundled-files.
 
+## Reproduce a workspace omission
+
+In a new empty directory save this as package.json.
+
+```json
+{"name":"workspace-test","private":true,"workspaces":["packages/*"]}
+```
+
+Create packages/a/package.json with these contents.
+
+```json
+{
+  "name": "sample-a",
+  "version": "1.0.0",
+  "dependencies": {"is-number": "7.0.0"},
+  "bundledDependencies": ["is-number"]
+}
+```
+
+With pack_spec_check.py in the workspace root, run
+
+```sh
+npm install --ignore-scripts --no-audit --no-fund
+npm pack -w sample-a --ignore-scripts
+python pack_spec_check.py sample-a-1.0.0.tgz --check-bundles
+```
+
+On Windows with npm 11.16.0 and a populated offline cache, the package
+was hoisted to the workspace root. The archive contained only the root
+manifest. The scanner returned 1 and reported missing-bundle. Installing
+the archive in a separate consumer succeeded, but resolving is-number
+from sample-a failed with MODULE_NOT_FOUND. See [npm #3466](https://github.com/npm/cli/issues/3466).
+Other npm versions and layouts may produce a complete archive.
+
+As a control, copy just packages/a/package.json to a fresh directory
+outside the workspace. Run the same install there and use
+`npm pack --ignore-scripts` without -w. Recheck that archive with the
+same scanner. In this example the scan returned 0 and consumer resolution
+succeeded. For real releases, keep the required build outputs and verify
+dependency versions, workspace references and lifecycle requirements
+before using a separate staging directory.
+
 ## Intentional bundles
 
 With npm 11.16.0 on Windows, offline installation of a synthetic tarball
