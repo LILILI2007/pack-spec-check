@@ -58,7 +58,7 @@ the artifact. Repack and test in a clean consumer project.
   omitted. Names, paths and error diagnostics may still be sensitive.
 * Exit 0 means no remaining findings, 1 means review findings and 2
   means a usage or inspection error. A finding alone cannot predict
-  installation failure. This tool does not resolve the dependency graph.
+  installation failure. The default scan does not resolve the dependency graph.
 
 ## Verify the bundles before publishing
 
@@ -83,12 +83,44 @@ If a dependency is intentionally external, correct the bundle declaration.
   bundleDependencies takes precedence over bundledDependencies.
 * Scoped names use the complete path, including the scope. An alias uses
   the installed directory name. A manifest elsewhere cannot satisfy it.
-* Even with --nested, bundle checks apply only to the root. Nested packages
+* With --check-bundles alone, only root declarations are checked. Nested packages
   may share hoisted dependencies. This checks the presence of regular
   manifest entries, without checking versions, payloads or transitive
   dependencies. Add --nested to parse their JSON and scan local specs.
 * Missing bundles and local references are separate findings. A missing
   file: bundle can produce both, even with --allow-bundled-files.
+
+## Check transitive dependencies for offline use
+
+A packed dependency can itself depend on a package missing from the
+archive. For example, if a bundle includes is-odd 3.0.1 without its
+required is-number dependency, npm 11.16.0 can install the tarball
+offline successfully even though Node cannot resolve is-number from
+is-odd. To check the packed dependency tree before distribution, run
+
+```sh
+python pack_spec_check.py my-cli-1.0.0.tgz --bundle-tree --json
+```
+
+This includes --check-bundles. Starting at those direct bundles, the
+scanner visits each reachable package location once. It checks dependencies
+except names also listed in optionalDependencies. The nearest package
+manifest wins, searching node_modules directories up to the archive root.
+An unrelated copy in a sibling package cannot satisfy the check.
+Missing entries produce missing-transitive with the requiring manifest
+and dependency name. A registry install may supply missing packages, so
+use this check when the bundle should contain its own required dependencies.
+
+JSON bundle_packages counts visited package locations and bundle_edges
+counts required dependency references from them, including missing ones.
+The manifests count includes all parsed package.json files under the
+root node_modules, even unreachable ones. Invalid JSON there is an input
+error. Use --nested to also scan nested specs for local references.
+
+This is a presence check. It skips peer-only and development dependencies
+and starts only at declared bundles. It cannot verify version compatibility,
+package entry points, platform requirements, install scripts or offline
+installation. Test in a clean consumer with an empty cache as well.
 
 ## Reproduce a workspace omission
 

@@ -120,6 +120,53 @@ class Packed(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scan.inspect_archive(self.path, check_bundles=True)
 
+    def test_tree_missing(self):
+        self.write((scan.ROOT, {"bundleDependencies": ["a", "absent"]}),
+                   ("package/node_modules/a/package.json", {"dependencies": {"b": "^1"}}),
+                   ("package/node_modules/c/node_modules/b/package.json", {}))
+        result = json.loads(self.run_cli(1, "--bundle-tree", "--json"))
+        self.assertEqual([(r["kind"], r["dependency"]) for r in result["findings"]],
+                         [("missing-bundle", "absent"), ("missing-transitive", "b")])
+        self.assertEqual(result["bundle_edges"], 1)
+
+    def test_tree_hoist_and_cycle(self):
+        self.write((scan.ROOT, {"bundledDependencies": ["@org/a", "b"]}),
+                   ("package/node_modules/@org/a/package.json", {"dependencies": {"b": "*"}}),
+                   ("package/node_modules/b/package.json", {"dependencies": {"@org/a": "*"}}))
+        result = json.loads(self.run_cli(0, "--bundle-tree", "--json"))
+        self.assertEqual((result["bundle_packages"], result["bundle_edges"]), (2, 2))
+
+    def test_tree_nearest(self):
+        slot = "package/node_modules/a/node_modules/b/package.json"
+        self.write((scan.ROOT, {"bundleDependencies": ["a"]}),
+                   ("package/node_modules/a/package.json", {"dependencies": {"b": "*"}}),
+                   (slot, {"dependencies": {"inner": "*"}}),
+                   ("package/node_modules/b/package.json", {"dependencies": {"outer": "*"}}))
+        row, = scan.inspect_archive(self.path, bundle_tree=True)["findings"]
+        self.assertEqual((row["manifest"], row["dependency"]), (slot, "inner"))
+
+    def test_tree_optional_and_unreachable(self):
+        self.write((scan.ROOT, {"bundleDependencies": ["a"], "dependencies": {"external": "*"}}),
+                   ("package/node_modules/a/package.json", {"dependencies": {"b": "*"},
+                    "optionalDependencies": {"b": "*"}, "peerDependencies": {"c": "*"}}),
+                   ("package/node_modules/x/package.json", {"dependencies": {"local": "file:../y"}}))
+        result = json.loads(self.run_cli(0, "--bundle-tree", "--json"))
+        self.assertEqual((result["bundle_packages"], result["bundle_edges"]), (1, 0))
+        self.assertIn(b"local", self.run_cli(1, "--bundle-tree", "--nested"))
+
+    def test_tree_invalid(self):
+        for deps in ([], {"../bad": "*"}, {"b": 1}):
+            self.write((scan.ROOT, {"bundleDependencies": ["a"]}),
+                       ("package/node_modules/a/package.json", {"dependencies": deps}))
+            self.run_cli(0, "--check-bundles")
+            self.run_cli(2, "--bundle-tree")
+
+    def test_tree_scope_lookup(self):
+        self.write((scan.ROOT, {"bundleDependencies": ["@org/a"]}),
+                   ("package/node_modules/@org/a/package.json", {"dependencies": {"b": "*"}}),
+                   ("package/node_modules/@org/node_modules/b/package.json", {}))
+        self.assertIn(b"Bundle packages: 2", self.run_cli(0, "--bundle-tree"))
+
     def test_truncated(self):
         self.write((scan.ROOT, {}))
         self.path.write_bytes(self.path.read_bytes()[:-5])

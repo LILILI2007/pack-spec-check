@@ -1,5 +1,6 @@
 """Find local references and missing bundles in packed npm manifests."""
 import argparse
+from collections import deque
 import gzip
 import json
 import re
@@ -36,6 +37,12 @@ def unique(pairs):
     return result
 
 
+def validate_name(dep):
+    if (not isinstance(dep, str) or not re.fullmatch(r"(?:@[^@/\\:\s]+/)?[^@/\\:\s]+", dep)
+            or dep.split("/")[-1] in (".", "..")):
+        raise ValueError("invalid bundled dependency name")
+
+
 def check_root_bundles(root, paths, rows):
     field = "bundleDependencies" if "bundleDependencies" in root else "bundledDependencies"
     declared = root.get(field, [])
@@ -45,18 +52,60 @@ def check_root_bundles(root, paths, rows):
         declared = []
     names = set()
     for dep in declared:
-        if (not isinstance(dep, str) or not re.fullmatch(r"(?:@[^@/\\:\s]+/)?[^@/\\:\s]+", dep)
-                or dep.split("/")[-1] in (".", "..")):
-            raise ValueError("invalid bundled dependency name")
+        validate_name(dep)
         names.add(dep)
     for dep in sorted(names):
         if f"package/node_modules/{dep}/package.json" not in paths:
             rows.append(dict(manifest=ROOT, field=field, dependency=dep,
                              kind="missing-bundle", bundle_declared=True, adjacent_manifest=False))
-    return len(names)
+    return sorted(names)
 
 
-def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False):
+def resolve_slot(owner, dep, manifests):
+    folder = owner.rsplit("/", 1)[0]
+    while True:
+        if folder.rsplit("/", 1)[-1] != "node_modules":
+            candidate = f"{folder}/node_modules/{dep}/package.json"
+            if candidate in manifests:
+                return candidate
+        if folder == "package":
+            return None
+        folder = folder.rsplit("/", 1)[0]
+
+
+def check_tree(names, manifests, rows):
+    pending = deque(resolve_slot(ROOT, dep, manifests) for dep in names)
+    seen = set()
+    edges = 0
+    while pending:
+        owner = pending.popleft()
+        if owner is None or owner in seen:
+            continue
+        seen.add(owner)
+        obj = manifests[owner]
+        deps = obj.get("dependencies", {})
+        optional = obj.get("optionalDependencies", {})
+        if not isinstance(deps, dict) or not isinstance(optional, dict):
+            raise ValueError("expected dependency map in " + owner)
+        for dep in sorted(deps.keys() - optional.keys()):
+            validate_name(dep)
+            if not isinstance(deps[dep], str):
+                raise ValueError("expected dependency string in " + owner)
+            edges += 1
+            target = resolve_slot(owner, dep, manifests)
+            if target:
+                pending.append(target)
+            else:
+                bundles = obj.get("bundleDependencies", obj.get("bundledDependencies", []))
+                declared = bundles is True or (isinstance(bundles, list) and dep in bundles)
+                rows.append(dict(manifest=owner, field="dependencies", dependency=dep,
+                                 kind="missing-transitive", bundle_declared=declared,
+                                 adjacent_manifest=False))
+    return len(seen), edges
+
+
+def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
+                    bundle_tree=False):
     manifests = {}
     paths = set()
     total = 0
@@ -73,7 +122,7 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
             if name in paths or not member.isfile():
                 raise ValueError("duplicate or non-file manifest")
             paths.add(name)
-            if name != ROOT and not nested:
+            if name != ROOT and not nested and not (bundle_tree and name.startswith("package/node_modules/")):
                 continue
             total += member.size
             if member.size > MAX_MANIFEST or total > MAX_TOTAL:
@@ -96,6 +145,8 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
     checked = 0
     allowed = 0
     for name, obj in sorted(manifests.items()):
+        if name != ROOT and not nested:
+            continue
         folder = name.rsplit("/", 1)[0]
         bundles = obj.get("bundleDependencies", obj.get("bundledDependencies", []))
         if not isinstance(bundles, (list, bool)):
@@ -122,8 +173,12 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
                 rows.append(dict(manifest=name, field=field, dependency=dep,
                                  kind=kind, bundle_declared=declared, adjacent_manifest=present))
     report = dict(manifests=len(manifests), checked=checked, allowed=allowed, findings=rows)
-    if check_bundles:
-        report["bundles_checked"] = check_root_bundles(manifests[ROOT], paths, rows)
+    if check_bundles or bundle_tree:
+        names = check_root_bundles(manifests[ROOT], paths, rows)
+        report["bundles_checked"] = len(names)
+        if bundle_tree:
+            packages, edges = check_tree(names, manifests, rows)
+            report.update(bundle_packages=packages, bundle_edges=edges)
     return report
 
 
@@ -135,10 +190,13 @@ def main():
                         help="allow declared file: bundles with an adjacent dependency manifest")
     parser.add_argument("--check-bundles", action="store_true",
                         help="check root bundle declarations for missing package manifests")
+    parser.add_argument("--bundle-tree", action="store_true",
+                        help="also require transitive dependencies of root bundles in the archive")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        report = inspect_archive(args.archive, args.nested, args.allow_bundled_files, args.check_bundles)
+        report = inspect_archive(args.archive, args.nested, args.allow_bundled_files,
+                                 args.check_bundles, args.bundle_tree)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2
@@ -149,7 +207,9 @@ def main():
             print(ascii(row["manifest"]), row["field"], ascii(row["dependency"]), row["kind"],
                   "bundle-declared=" + str(row["bundle_declared"]),
                   "adjacent-manifest=" + str(row["adjacent_manifest"]))
-        if args.check_bundles:
+        if args.bundle_tree:
+            print("Bundle packages:", report["bundle_packages"], "Required edges:", report["bundle_edges"])
+        if args.check_bundles or args.bundle_tree:
             print("Root bundles checked:", report["bundles_checked"])
         print("Manifests:", report["manifests"], "Checked:", report["checked"],
               "Allowed:", report["allowed"], "Findings:", len(report["findings"]))
