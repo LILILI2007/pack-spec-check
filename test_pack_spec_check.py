@@ -71,6 +71,55 @@ class Packed(unittest.TestCase):
         self.assertEqual(report["allowed"], 1)
         self.assertEqual([r["dependency"] for r in report["findings"]], ["b", "c", "d"])
 
+    def test_missing_registry_bundle(self):
+        self.write((scan.ROOT, {"bundleDependencies": ["a", "a"], "dependencies": {"a": "1"}}))
+        self.run_cli(0)
+        report = json.loads(self.run_cli(1, "--check-bundles", "--json"))
+        self.assertEqual(report["bundles_checked"], 1)
+        row, = report["findings"]
+        self.assertEqual((row["dependency"], row["kind"]), ("a", "missing-bundle"))
+        self.assertFalse(row["adjacent_manifest"])
+
+    def test_scoped_bundle(self):
+        self.write((scan.ROOT, {"bundledDependencies": ["@demo/a", "@other/a"]}),
+                   ("package/node_modules/@demo/a/package.json", {}),
+                   ("package/examples/node_modules/@other/a/package.json", {}))
+        row, = scan.inspect_archive(self.path, check_bundles=True)["findings"]
+        self.assertEqual((row["field"], row["dependency"]), ("bundledDependencies", "@other/a"))
+
+    def test_boolean_expansion(self):
+        self.write((scan.ROOT, {"bundleDependencies": True, "dependencies": {"a": "1"},
+                                "optionalDependencies": {"b": "1"}, "peerDependencies": {"c": "2"}}),
+                   ("package/node_modules/a/package.json", {"bundleDependencies": ["b"]}))
+        report = json.loads(self.run_cli(0, "--nested", "--check-bundles", "--json"))
+        self.assertEqual(report["bundles_checked"], 1)
+
+    def test_optional_only_not_implicitly_bundled(self):
+        self.write((scan.ROOT, {"bundleDependencies": True,
+                                "optionalDependencies": {"a": "file:../a"}}),
+                   ("package/node_modules/a/package.json", {}))
+        report = json.loads(self.run_cli(1, "--check-bundles", "--allow-bundled-files", "--json"))
+        self.assertEqual(report["bundles_checked"], 0)
+        self.assertFalse(report["findings"][0]["bundle_declared"])
+
+    def test_false_precedence(self):
+        self.write((scan.ROOT, {"bundleDependencies": False, "bundledDependencies": ["b"]}))
+        self.assertIn(b"Root bundles checked: 0", self.run_cli(0, "--check-bundles"))
+
+    def test_file_bundle_checks(self):
+        self.write((scan.ROOT, {"dependencies": {"a": "file:../a", "b": "file:../b"},
+                                "bundleDependencies": ["a", "b"]}),
+                   ("package/node_modules/a/package.json", {}))
+        report = json.loads(self.run_cli(1, "--check-bundles", "--allow-bundled-files", "--json"))
+        self.assertEqual(report["allowed"], 1)
+        self.assertEqual([r["kind"] for r in report["findings"]], ["file", "missing-bundle"])
+
+    def test_invalid_bundle_name(self):
+        for value in (None, {}, 1, "", "@scope/..", "../a", "a/b", "a\\b", "@foo", "a:b"):
+            self.write((scan.ROOT, {"bundleDependencies": [value]}))
+            with self.assertRaises(ValueError):
+                scan.inspect_archive(self.path, check_bundles=True)
+
     def test_truncated(self):
         self.write((scan.ROOT, {}))
         self.path.write_bytes(self.path.read_bytes()[:-5])

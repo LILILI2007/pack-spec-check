@@ -60,6 +60,36 @@ the artifact. Repack and test in a clean consumer project.
   means a usage or inspection error. A finding alone cannot predict
   installation failure. This tool does not resolve the dependency graph.
 
+## Verify the bundles before publishing
+
+An npm pack run can succeed even when a declared dependency is absent
+from the tarball. See [npm #6249](https://github.com/npm/cli/issues/6249).
+Check the actual archive without extracting or installing it.
+
+```sh
+python pack_spec_check.py my-cli-1.0.0.tgz --check-bundles --json
+```
+
+For example, if the root manifest declares
+`"bundleDependencies": ["is-number"]` but the tarball lacks
+`package/node_modules/is-number/package.json`, expect exit 1 with
+`missing-bundle`. Install the intended production dependencies in a clean
+build directory, review the resulting archive and repeat the check.
+If a dependency is intentionally external, correct the bundle declaration.
+
+* The check counts distinct root bundle names in `bundles_checked`.
+  An explicit list includes every named package, even optional ones.
+  Boolean true expands the keys of dependencies. False checks none.
+  bundleDependencies takes precedence over bundledDependencies.
+* Scoped names use the complete path, including the scope. An alias uses
+  the installed directory name. A manifest elsewhere cannot satisfy it.
+* Even with --nested, bundle checks apply only to the root. Nested packages
+  may share hoisted dependencies. This checks the presence of regular
+  manifest entries, without checking versions, payloads or transitive
+  dependencies. Add --nested to parse their JSON and scan local specs.
+* Missing bundles and local references are separate findings. A missing
+  file: bundle can produce both, even with --allow-bundled-files.
+
 ## Intentional bundles
 
 With npm 11.16.0 on Windows, offline installation of a synthetic tarball

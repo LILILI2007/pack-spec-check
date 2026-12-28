@@ -1,4 +1,4 @@
-"""Find local dependency references in packed npm manifests."""
+"""Find local references and missing bundles in packed npm manifests."""
 import argparse
 import gzip
 import json
@@ -36,7 +36,27 @@ def unique(pairs):
     return result
 
 
-def inspect_archive(filename, nested=False, allow_bundled_files=False):
+def check_root_bundles(root, paths, rows):
+    field = "bundleDependencies" if "bundleDependencies" in root else "bundledDependencies"
+    declared = root.get(field, [])
+    if declared is True:
+        declared = root.get("dependencies", {}).keys()
+    elif declared is False:
+        declared = []
+    names = set()
+    for dep in declared:
+        if (not isinstance(dep, str) or not re.fullmatch(r"(?:@[^@/\\:\s]+/)?[^@/\\:\s]+", dep)
+                or dep.split("/")[-1] in (".", "..")):
+            raise ValueError("invalid bundled dependency name")
+        names.add(dep)
+    for dep in sorted(names):
+        if f"package/node_modules/{dep}/package.json" not in paths:
+            rows.append(dict(manifest=ROOT, field=field, dependency=dep,
+                             kind="missing-bundle", bundle_declared=True, adjacent_manifest=False))
+    return len(names)
+
+
+def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False):
     manifests = {}
     paths = set()
     total = 0
@@ -91,7 +111,8 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False):
                 kind = classify(spec)
                 if not kind:
                     continue
-                declared = (field != "peerDependencies" if bundles is True
+                declared = (field != "peerDependencies" and dep in obj.get("dependencies", {})
+                            if bundles is True
                             else isinstance(bundles, list) and dep in bundles)
                 present = f"{folder}/node_modules/{dep}/package.json" in paths
                 if (allow_bundled_files and declared and present and kind == "file"
@@ -100,7 +121,10 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False):
                     continue
                 rows.append(dict(manifest=name, field=field, dependency=dep,
                                  kind=kind, bundle_declared=declared, adjacent_manifest=present))
-    return dict(manifests=len(manifests), checked=checked, allowed=allowed, findings=rows)
+    report = dict(manifests=len(manifests), checked=checked, allowed=allowed, findings=rows)
+    if check_bundles:
+        report["bundles_checked"] = check_root_bundles(manifests[ROOT], paths, rows)
+    return report
 
 
 def main():
@@ -109,10 +133,12 @@ def main():
     parser.add_argument("--nested", action="store_true", help="also inspect nested package.json files")
     parser.add_argument("--allow-bundled-files", action="store_true",
                         help="allow declared file: bundles with an adjacent dependency manifest")
+    parser.add_argument("--check-bundles", action="store_true",
+                        help="check root bundle declarations for missing package manifests")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        report = inspect_archive(args.archive, args.nested, args.allow_bundled_files)
+        report = inspect_archive(args.archive, args.nested, args.allow_bundled_files, args.check_bundles)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2
@@ -123,6 +149,8 @@ def main():
             print(ascii(row["manifest"]), row["field"], ascii(row["dependency"]), row["kind"],
                   "bundle-declared=" + str(row["bundle_declared"]),
                   "adjacent-manifest=" + str(row["adjacent_manifest"]))
+        if args.check_bundles:
+            print("Root bundles checked:", report["bundles_checked"])
         print("Manifests:", report["manifests"], "Checked:", report["checked"],
               "Allowed:", report["allowed"], "Findings:", len(report["findings"]))
     return int(bool(report["findings"]))
