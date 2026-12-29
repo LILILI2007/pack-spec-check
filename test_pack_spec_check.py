@@ -32,6 +32,56 @@ class Packed(unittest.TestCase):
         self.assertNotIn(b"Traceback", proc.stderr)
         return proc.stdout
 
+    def test_bad_probes(self):
+        self.write((scan.ROOT, {"exports": "./main.js"}))
+        for query in ("", "pkg", "./", "./../outside", "./a?b", "./*", "./node_modules/pkg"):
+            with self.assertRaises(ValueError):
+                scan.inspect_archive(self.path, probes=[query])
+
+    def test_missing_exports(self):
+        self.write((scan.ROOT, {"main": "index.js"}))
+        self.run_cli(2, "--probe-import", ".")
+
+    def test_node_unavailable(self):
+        self.write((scan.ROOT, {"exports": "./main.js"}))
+        with patch.object(scan.shutil, "which", return_value=None), self.assertRaises(ValueError):
+            scan.inspect_archive(self.path, probes=["."])
+
+    def need_node(self):
+        node = scan.shutil.which("node")
+        if not node or int(subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"])) < 22:
+            self.skipTest("Node 22+ required for live import probes")
+
+    def test_wildcard(self):
+        self.need_node()
+        self.write((scan.ROOT, {"exports": {"./api/*": "./dist/*.js", "./api/internal": None}}),
+                   ("package/dist/Thing.js", b"throw new Error()"))
+        result = json.loads(self.run_cli(1, "--probe-import", "./api/thing", "--probe-import",
+                                         "./api/Thing", "--probe-import", "./api/internal",
+                                         "--probe-import", "./api/other", "--json"))
+        self.assertEqual(result["imports_checked"], 4)
+        self.assertEqual([row["kind"] for row in result["findings"]],
+                         ["import-case", "not-exported", "import-missing"])
+        self.assertEqual(result["findings"][0]["alternatives"], ["package/dist/Thing.js"])
+
+    def test_conditions(self):
+        self.need_node()
+        self.write((scan.ROOT, {"exports": {"require": "./a.cjs", "import": "./a.mjs"}}),
+                   ("package/a.mjs", b"throw new Error()"))
+        self.run_cli(0, "--probe-import", ".")
+
+    def test_invalid_target(self):
+        self.need_node()
+        self.write((scan.ROOT, {"exports": "../outside"}))
+        self.run_cli(2, "--probe-import", ".")
+
+    def test_percent_encoding(self):
+        self.need_node()
+        self.write((scan.ROOT, {"exports": "./folder/file%20name.js"}),
+                   ("package/folder/file name.js", b""))
+        self.run_cli(0, "--probe-import", ".")
+
+
     def test_skill_reference_depth(self):
         src = 'package/skills/db/references/a.md'
         self.write((scan.ROOT, {}), (src, b'\n[ok](b.md) [wrong](references/b.md)'),

@@ -2,6 +2,11 @@
 import argparse
 from collections import deque
 import gzip
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import json
 import re
 from urllib.parse import unquote
@@ -190,8 +195,66 @@ def check_skills(docs, files, rows):
     return checked
 
 
+RESOLVE = r"""
+import {readFileSync} from 'node:fs'
+import {fileURLToPath} from 'node:url'
+import {relative, sep} from 'node:path'
+if (Number(process.versions.node.split('.')[0]) < 22) process.exit(2)
+const queries = JSON.parse(readFileSync(0, 'utf8'))
+const output = queries.map(query => {
+  try {
+    const url = import.meta.resolve('packed-probe' + query.slice(1))
+    const path = relative(process.cwd(), fileURLToPath(url))
+    if (!path || path.startsWith('..' + sep)) process.exit(2)
+    return path.split(sep).join('/')
+  } catch (err) {
+    if (err.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') return null
+    process.exit(2)
+  }
+})
+console.log(JSON.stringify(output))
+"""
+
+
+def check_imports(obj, files, rows, requests):
+    exports = obj.get("exports")
+    if not isinstance(exports, (dict, list, str)) or len(requests) > 256:
+        raise ValueError("expected root exports and up to 256 import probes")
+    for query in requests:
+        if query != "." and (not re.fullmatch(r"\./[A-Za-z0-9_@./+-]+", query)
+                             or any(p.lower() in ("", ".", "..", "node_modules")
+                                    for p in query[2:].split("/"))):
+            raise ValueError("expected . or a literal ./subpath")
+    node = shutil.which("node")
+    if not node:
+        raise ValueError("--probe-import needs Node.js 22+")
+    with tempfile.TemporaryDirectory() as folder:
+        manifest = dict(name="packed-probe", exports=exports)
+        Path(folder, "package.json").write_text(json.dumps(manifest), encoding="ascii")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NODE_")}
+        result = subprocess.run([node, "--input-type=module", "-e", RESOLVE], cwd=folder,
+                                input=json.dumps(requests).encode(), env=env,
+                                capture_output=True, timeout=15)
+        if result.returncode:
+            raise ValueError("cannot resolve exports with Node.js 22+")
+        targets = json.loads(result.stdout.decode("utf-8"))
+    folded = {}
+    for path, regular in files.items():
+        if regular:
+            folded.setdefault(path.casefold(), []).append(path)
+    for query, target in zip(requests, targets):
+        path = "package/" + target if target is not None else None
+        if files.get(path):
+            continue
+        alternatives = sorted(folded.get(path.casefold(), [])) if path else []
+        kind = "not-exported" if path is None else "import-case" if alternatives else "import-missing"
+        rows.append(dict(field="import", request=query, target=path, kind=kind,
+                         alternatives=alternatives))
+
+
+
 def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
-                    bundle_tree=False, node_bins=False, skill_links=False):
+                    bundle_tree=False, node_bins=False, skill_links=False, probes=()):
     files = {}
     docs = {}
     doc_bytes = 0
@@ -205,7 +268,7 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
                 raise ValueError("archive limit exceeded")
             name = member.name
             is_doc = skill_links and re.fullmatch(r"package/skills/[^/]+/.+\.[mM][dD]", name)
-            if skill_links:
+            if skill_links or probes:
                 if name in files:
                     raise ValueError("duplicate archive path")
                 files[name] = member.isfile()
@@ -298,6 +361,9 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
     if skill_links:
         report["skill_documents"] = len(docs)
         report["skill_links_checked"] = check_skills(docs, files, rows)
+    if probes:
+        check_imports(manifests[ROOT], files, rows, probes)
+        report["imports_checked"] = len(probes)
     return report
 
 
@@ -315,18 +381,25 @@ def main():
                         help="require the standard env node shebang in root bin targets")
     parser.add_argument("--skill-links", action="store_true",
                         help="check relative Markdown document links under skills/<name>/")
+    parser.add_argument("--probe-import", action="append", default=[], metavar="SUBPATH",
+                        help="check a concrete root exports subpath with Node 22+ (repeatable)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
         report = inspect_archive(args.archive, args.nested, args.allow_bundled_files,
-                                 args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links)
-    except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError) as error:
+                                 args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links,
+                                 args.probe_import)
+    except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError, RecursionError,
+            subprocess.SubprocessError) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(report, indent=2))
     else:
         for row in report["findings"]:
+            if row["field"] == "import":
+                print(ascii(row["request"]), row["kind"], ascii(row["target"]), ascii(row["alternatives"]))
+                continue
             if row["field"] == "skill-link":
                 print(ascii(row["source"]), row["line"], ascii(row["target"]), row["kind"])
                 continue
@@ -336,6 +409,8 @@ def main():
             print(ascii(row["manifest"]), row["field"], ascii(row["dependency"]), row["kind"],
                   "bundle-declared=" + str(row["bundle_declared"]),
                   "adjacent-manifest=" + str(row["adjacent_manifest"]))
+        if args.probe_import:
+            print("Imports:", report["imports_checked"])
         if args.skill_links:
             print("Skill documents:", report["skill_documents"], "Links:", report["skill_links_checked"])
         if args.node_bins:

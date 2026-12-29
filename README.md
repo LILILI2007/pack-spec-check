@@ -12,7 +12,7 @@ and [npm #8181](https://github.com/npm/cli/issues/8181).
 Download and extract the source ZIP from Releases. Copy
 `pack_spec_check.py` anywhere. Use Python 3.9+ with the standard library.
 The scanner reads the gzip tarball directly. It does not install packages,
-extract files, execute scripts or access the network.
+extract files, execute package scripts or access the network.
 
 ```sh
 python pack_spec_check.py example-1.0.0.tgz
@@ -231,6 +231,41 @@ indented examples can cause missed or extra findings. No check for a
 missing skill directory or for installers that copy only part of the package.
 Use canonical archives with unique paths. Limits are 1 MiB per skill
 document, 16 MiB across documents and 20,000 checked links.
+
+## Test concrete ESM imports against a tarball
+
+A wildcard can match some packed files while one documented import
+resolves to the wrong case. Windows can accept that import locally.
+For an example involving explicit exports see
+[Athenna Common #187](https://github.com/AthennaIO/Common/issues/187).
+
+```sh
+python pack_spec_check.py example-1.0.0.tgz --probe-import . --probe-import ./helpers/enum --json
+```
+
+Requires a trusted Node.js 22+ on PATH and an explicit root `exports`
+map or target. Pass the public subpath as used by a consumer, omitting
+the package name. For example, for `import "example/helpers/enum"`
+use `./helpers/enum`. Repeat for up to 256 concrete requests. Use
+ASCII letters, digits, underscores, dots, @, plus, hyphens and slashes.
+Paths must have nonempty components and cannot traverse directories.
+
+The scanner writes a temporary package.json containing only a synthetic
+name and the exports value. It runs its own Node helper with
+`import.meta.resolve` under the default ESM conditions, then compares
+the resulting path against regular files in the archive. No package
+code runs. No archive member is unpacked. Use trusted local npm packs.
+
+* `import-case` lists case-folded alternatives. Fix the export target
+  or documented spelling and repack.
+* `import-missing` means no matching regular file was packed.
+* `not-exported` means Node rejected that public subpath.
+
+JSON includes `imports_checked`. Resolution errors such as invalid
+targets, unsupported input and unavailable Node give exit 2. This
+checks only the requested paths. CommonJS, custom conditions, actual
+module evaluation, transitive imports and legacy main resolution are
+outside scope. Node version and platform can affect resolution.
 
 ## Limits and tests
 
