@@ -32,6 +32,44 @@ class Packed(unittest.TestCase):
         self.assertNotIn(b"Traceback", proc.stderr)
         return proc.stdout
 
+    def stage(self, *names):
+        stage = self.path.parent / "build"
+        stage.mkdir()
+        for name in names:
+            path = stage / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(b"")
+        return stage
+
+    def test_staged_routes(self):
+        stage = self.stage("blog/[id].js", "{x,y}.vue", "skip.txt")
+        self.write((scan.ROOT, {}), ("package/dist/blog/i.js", b""))
+        report = json.loads(self.run_cli(1, "--require-tree", stage, "dist", "--suffix",
+                                         ".js", "--suffix", ".vue", "--json"))
+        self.assertEqual(report["staged_files"], 2)
+        self.assertEqual([r["path"] for r in report["findings"]],
+                         ["package/dist/blog/[id].js", "package/dist/{x,y}.vue"])
+
+    def test_staged_root(self):
+        self.write((scan.ROOT, {}), ("package/a.js", b"edited"))
+        self.run_cli(0, "--require-tree", self.stage("a.js"), ".")
+
+    def test_staged_hardlink(self):
+        self.link_pack()
+        self.assertIn(b"not-regular", self.run_cli(1, "--require-tree", self.stage("index.js"), "."))
+
+    def test_bad_prefix(self):
+        self.write((scan.ROOT, {}))
+        stage = self.stage("test.js")
+        for prefix in ("", "..", "/dist", "dist/../out", "a//b"):
+            self.run_cli(2, "--require-tree", stage, prefix)
+
+    def test_empty_stage(self):
+        self.write((scan.ROOT, {}))
+        self.run_cli(2, "--require-tree", self.stage(), ".")
+        self.run_cli(2, "--suffix", ".js")
+        self.run_cli(2, "--require-tree", self.path, ".")
+
     def link_pack(self, name="package/index.js"):
         with tarfile.open(self.path, "w:gz") as tar:
             meta = tarfile.TarInfo(scan.ROOT)

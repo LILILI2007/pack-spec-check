@@ -316,6 +316,30 @@ the candidate. Use npm diff to inspect edits. Review intentional removals
 before adopting a new baseline. This cannot detect a path already absent
 from both archives or guarantee that imports work after installation.
 
+## Check your first release against the build directory
+
+When both archives omit the same route, compare with the built files
+directly. For a package that should ship every JavaScript and Vue file
+from ./build under dist, run
+
+~~~sh
+python pack_spec_check.py candidate.tgz --require-tree ./build dist --suffix .js --suffix .vue --json
+~~~
+
+A local build/blog/[slug].js requires a regular archive entry named
+package/dist/blog/[slug].js. Use a dot for the package root. The prefix
+uses forward slashes. Selection is recursive and case sensitive, including
+hidden files. Suffixes are literal endings. Omit them to require all files.
+This models your release requirements independently of npm ignore rules.
+File contents and extra archive entries are outside this comparison.
+
+The staged_files count covers selected regular files. Missing names
+and non-regular replacements give staging findings and exit 1. Empty
+selections, duplicate archive paths, special files, links or Windows
+reparse points encountered in staging, and trees above 100,000 entries
+give exit 2. Use a stable, trusted build tree with trusted parent paths.
+Mounts may be crossed. Review reported filenames before sharing.
+
 ## Limits and tests
 
 Use trusted npm pack output with canonical package/ paths. The scanner
