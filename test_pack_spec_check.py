@@ -32,6 +32,42 @@ class Packed(unittest.TestCase):
         self.assertNotIn(b"Traceback", proc.stderr)
         return proc.stdout
 
+    def link_pack(self, name="package/index.js"):
+        with tarfile.open(self.path, "w:gz") as tar:
+            meta = tarfile.TarInfo(scan.ROOT)
+            meta.size = 2
+            tar.addfile(meta, io.BytesIO(b"{}"))
+            for path, kind in ((name, tarfile.LNKTYPE), ("package/sub/ref", tarfile.SYMTYPE)):
+                entry = tarfile.TarInfo(path)
+                entry.type = kind
+                entry.linkname = "package/alias.js" if kind == tarfile.LNKTYPE else "../alias.js"
+                tar.addfile(entry)
+            tar.addfile(tarfile.TarInfo("package/alias.js"))
+
+    def test_archive_links(self):
+        self.link_pack()
+        self.run_cli(0)
+        rows = json.loads(self.run_cli(1, "--json", "--archive-links"))
+        self.assertEqual(rows["archive_links"], 2)
+        self.assertEqual(rows["findings"], [
+            dict(field="archive-link", path="package/index.js", target="package/alias.js",
+                 kind="hardlink"),
+            dict(field="archive-link", path="package/sub/ref", target="../alias.js",
+                 kind="symlink")])
+        self.assertIn(b"hardlink 'package/index.js'", self.run_cli(1, "--archive-links"))
+
+    def test_duplicate_content_allowed(self):
+        self.write((scan.ROOT, {}), ("package/index.js", b"42"), ("package/alias.js", b"42"))
+        self.assertEqual(json.loads(self.run_cli(0, "--archive-links", "--json"))["archive_links"], 0)
+
+    def test_archive_link_collision(self):
+        self.link_pack("package/alias.js")
+        self.run_cli(2, "--archive-links")
+
+    def test_archive_link_manifest(self):
+        self.link_pack("package/sub/package.json")
+        self.run_cli(2, "--archive-links")
+
     def test_bad_probes(self):
         self.write((scan.ROOT, {"exports": "./main.js"}))
         for query in ("", "pkg", "./", "./../outside", "./a?b", "./*", "./node_modules/pkg"):

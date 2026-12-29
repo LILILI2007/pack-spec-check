@@ -254,7 +254,9 @@ def check_imports(obj, files, rows, requests):
 
 
 def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
-                    bundle_tree=False, node_bins=False, skill_links=False, probes=()):
+                    bundle_tree=False, node_bins=False, skill_links=False, probes=(),
+                    archive_links=False):
+    links = []
     files = {}
     docs = {}
     doc_bytes = 0
@@ -268,7 +270,10 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
                 raise ValueError("archive limit exceeded")
             name = member.name
             is_doc = skill_links and re.fullmatch(r"package/skills/[^/]+/.+\.[mM][dD]", name)
-            if skill_links or probes:
+            if archive_links and (member.islnk() or member.issym()):
+                links.append(dict(field="archive-link", path=name, target=member.linkname,
+                                  kind="hardlink" if member.islnk() else "symlink"))
+            if skill_links or probes or archive_links:
                 if name in files:
                     raise ValueError("duplicate archive path")
                 files[name] = member.isfile()
@@ -350,6 +355,9 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
                 rows.append(dict(manifest=name, field=field, dependency=dep,
                                  kind=kind, bundle_declared=declared, adjacent_manifest=present))
     report = dict(manifests=len(manifests), checked=checked, allowed=allowed, findings=rows)
+    if archive_links:
+        report["archive_links"] = len(links)
+        rows.extend(links)
     if check_bundles or bundle_tree:
         names = check_root_bundles(manifests[ROOT], paths, rows)
         report["bundles_checked"] = len(names)
@@ -381,6 +389,8 @@ def main():
                         help="require the standard env node shebang in root bin targets")
     parser.add_argument("--skill-links", action="store_true",
                         help="check relative Markdown document links under skills/<name>/")
+    parser.add_argument("--archive-links", action="store_true",
+                        help="flag tar hard links and symbolic links that installs may omit")
     parser.add_argument("--probe-import", action="append", default=[], metavar="SUBPATH",
                         help="check a concrete root exports subpath with Node 22+ (repeatable)")
     parser.add_argument("--json", action="store_true")
@@ -388,7 +398,7 @@ def main():
     try:
         report = inspect_archive(args.archive, args.nested, args.allow_bundled_files,
                                  args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links,
-                                 args.probe_import)
+                                 args.probe_import, args.archive_links)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError, RecursionError,
             subprocess.SubprocessError) as error:
         print(ascii(str(error)), file=sys.stderr)
@@ -397,6 +407,9 @@ def main():
         print(json.dumps(report, indent=2))
     else:
         for row in report["findings"]:
+            if row["field"] == "archive-link":
+                print(row["kind"], ascii(row["path"]), "->", ascii(row["target"]))
+                continue
             if row["field"] == "import":
                 print(ascii(row["request"]), row["kind"], ascii(row["target"]), ascii(row["alternatives"]))
                 continue

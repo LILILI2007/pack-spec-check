@@ -267,6 +267,30 @@ checks only the requested paths. CommonJS, custom conditions, actual
 module evaluation, transitive imports and legacy main resolution are
 outside scope. Node version and platform can affect resolution.
 
+## Catch files lost during installation
+
+Run this before publishing packages built from hard-linked staging
+trees or bundled dependencies. See [npm #7608](https://github.com/npm/cli/issues/7608).
+
+~~~sh
+python pack_spec_check.py my-package-1.0.0.tgz --archive-links --json
+~~~
+
+This optional strict policy flags every tar hard link and symbolic link,
+including nested dependencies. Each archive-link finding shows the raw
+path, target and kind (hardlink or symlink). The archive_links count
+includes both kinds. No target is followed. Duplicate member names in
+this mode or links at package.json paths cause exit 2.
+
+In a Windows test with npm 11.16.0, npm pack stored alias.js as a regular
+file and index.js as a hard link to it. An offline install succeeded but
+requiring the index.js subpath failed with MODULE_NOT_FOUND. Different
+installers may behave differently. Stage independent regular files for
+paths consumers need, repack and inspect the new tarball. Identical
+contents in separate regular entries are fine. Also test direct imports
+in a fresh consumer because a successful package root import can hide
+a missing file.
+
 ## Limits and tests
 
 Use trusted npm pack output with canonical package/ paths. The scanner
