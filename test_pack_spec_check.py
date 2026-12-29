@@ -68,6 +68,52 @@ class Packed(unittest.TestCase):
         self.link_pack("package/sub/package.json")
         self.run_cli(2, "--archive-links")
 
+    def previous(self, *pairs):
+        self.write(*pairs)
+        path = self.path.with_name("prior.tgz")
+        self.path.rename(path)
+        return path
+
+    def test_baseline_exact_paths(self):
+        root = (scan.ROOT, {"name": "example"})
+        old = self.previous(root, ("package/[slug].js", b""), ("package/D.js", b""))
+        self.write(root, ("package/s.js", b""), ("package/d.js", b""))
+        row = json.loads(self.run_cli(1, "--baseline", old, "--json"))
+        self.assertEqual(row["baseline_files"], 3)
+        self.assertEqual([f["path"] for f in row["findings"]], ["package/D.js", "package/[slug].js"])
+        self.assertIn(b"missing-file", self.run_cli(1, "--baseline", old))
+
+    def test_baseline_new_and_edited(self):
+        old = self.previous((scan.ROOT, {"name": "a", "version": "1"}), ("package/a", b"one"))
+        self.write((scan.ROOT, {"name": "a", "version": "2"}), ("package/a", b"two"),
+                   ("package/extra", b""))
+        self.run_cli(0, "--baseline", old)
+
+    def test_baseline_regression_to_link(self):
+        old = self.previous((scan.ROOT, {"name": "a"}), ("package/a", b"one"))
+        with tarfile.open(self.path, "w:gz") as tar:
+            raw = b'{"name":"a"}'
+            entry = tarfile.TarInfo(scan.ROOT)
+            entry.size = len(raw)
+            tar.addfile(entry, io.BytesIO(raw))
+            link = tarfile.TarInfo("package/a")
+            link.type, link.linkname = tarfile.LNKTYPE, scan.ROOT
+            tar.addfile(link)
+        row = json.loads(self.run_cli(1, "--baseline", old, "--archive-links", "--json"))
+        self.assertEqual([f["kind"] for f in row["findings"]], ["became-non-file", "hardlink"])
+
+    def test_baseline_requires_identity(self):
+        old = self.previous((scan.ROOT, {"name": "a"}))
+        for obj in ({}, {"name": "b"}, {"name": ["a"]}):
+            self.write((scan.ROOT, obj))
+            self.run_cli(2, "--baseline", old)
+
+    def test_baseline_duplicate_entry(self):
+        root = (scan.ROOT, {"name": "a"})
+        old = self.previous(root, ("package/a", b""), ("package/a", b""))
+        self.write(root)
+        self.run_cli(2, "--baseline", old)
+
     def test_bad_probes(self):
         self.write((scan.ROOT, {"exports": "./main.js"}))
         for query in ("", "pkg", "./", "./../outside", "./a?b", "./*", "./node_modules/pkg"):

@@ -253,9 +253,8 @@ def check_imports(obj, files, rows, requests):
 
 
 
-def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
-                    bundle_tree=False, node_bins=False, skill_links=False, probes=(),
-                    archive_links=False):
+def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False,
+                 skill_links=False, archive_links=False, inventory=False):
     links = []
     files = {}
     docs = {}
@@ -273,7 +272,7 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
             if archive_links and (member.islnk() or member.issym()):
                 links.append(dict(field="archive-link", path=name, target=member.linkname,
                                   kind="hardlink" if member.islnk() else "symlink"))
-            if skill_links or probes or archive_links:
+            if skill_links or inventory or archive_links:
                 if name in files:
                     raise ValueError("duplicate archive path")
                 files[name] = member.isfile()
@@ -323,6 +322,28 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
                 raise ValueError("archive limit exceeded")
     if ROOT not in manifests:
         raise ValueError("missing " + ROOT)
+    return manifests, paths, files, issues, docs, links
+
+
+def compare_files(baseline, name, files, rows):
+    manifests, _, previous, _, _, _ = read_archive(baseline, inventory=True)
+    if not isinstance(name, str) or not name.strip() or name != manifests[ROOT].get("name"):
+        raise ValueError("expected matching nonempty package names")
+    required = sorted(path for path, regular in previous.items() if regular)
+    for path in required:
+        if not files.get(path):
+            kind = "became-non-file" if path in files else "missing-file"
+            rows.append(dict(field="baseline", kind=kind, path=path))
+    return len(required)
+
+
+def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
+                    bundle_tree=False, node_bins=False, skill_links=False, probes=(),
+                    archive_links=False, baseline=None):
+    manifests, paths, files, issues, docs, links = read_archive(
+        filename, nested=nested, bundle_tree=bundle_tree, node_bins=node_bins,
+        skill_links=skill_links, archive_links=archive_links,
+        inventory=bool(probes) or baseline is not None)
     rows = []
     checked = 0
     allowed = 0
@@ -355,6 +376,8 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
                 rows.append(dict(manifest=name, field=field, dependency=dep,
                                  kind=kind, bundle_declared=declared, adjacent_manifest=present))
     report = dict(manifests=len(manifests), checked=checked, allowed=allowed, findings=rows)
+    if baseline is not None:
+        report["baseline_files"] = compare_files(baseline, manifests[ROOT].get("name"), files, rows)
     if archive_links:
         report["archive_links"] = len(links)
         rows.extend(links)
@@ -389,6 +412,8 @@ def main():
                         help="require the standard env node shebang in root bin targets")
     parser.add_argument("--skill-links", action="store_true",
                         help="check relative Markdown document links under skills/<name>/")
+    parser.add_argument("--baseline", metavar="PREVIOUS.tgz",
+                        help="require every regular path from a previous archive of the same package")
     parser.add_argument("--archive-links", action="store_true",
                         help="flag tar hard links and symbolic links that installs may omit")
     parser.add_argument("--probe-import", action="append", default=[], metavar="SUBPATH",
@@ -398,7 +423,7 @@ def main():
     try:
         report = inspect_archive(args.archive, args.nested, args.allow_bundled_files,
                                  args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links,
-                                 args.probe_import, args.archive_links)
+                                 args.probe_import, args.archive_links, args.baseline)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError, RecursionError,
             subprocess.SubprocessError) as error:
         print(ascii(str(error)), file=sys.stderr)
@@ -407,6 +432,9 @@ def main():
         print(json.dumps(report, indent=2))
     else:
         for row in report["findings"]:
+            if row["field"] == "baseline":
+                print("baseline", row["kind"], ascii(row["path"]))
+                continue
             if row["field"] == "archive-link":
                 print(row["kind"], ascii(row["path"]), "->", ascii(row["target"]))
                 continue
@@ -422,6 +450,8 @@ def main():
             print(ascii(row["manifest"]), row["field"], ascii(row["dependency"]), row["kind"],
                   "bundle-declared=" + str(row["bundle_declared"]),
                   "adjacent-manifest=" + str(row["adjacent_manifest"]))
+        if args.baseline is not None:
+            print("Baseline files:", report["baseline_files"])
         if args.probe_import:
             print("Imports:", report["imports_checked"])
         if args.skill_links:

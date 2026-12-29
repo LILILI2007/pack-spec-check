@@ -291,6 +291,31 @@ contents in separate regular entries are fine. Also test direct imports
 in a fresh consumer because a successful package root import can hide
 a missing file.
 
+## Detect file losses after changing packers
+
+Keep a known good tarball before switching npm versions. For example,
+[npm #10260](https://github.com/npm/cli/issues/10260) reports that
+route names like [slug].js can disappear when packing with a glob.
+
+~~~sh
+python pack_spec_check.py candidate.tgz --baseline previous.tgz --json
+~~~
+
+Both archives need the same nonempty root package name and unique
+member paths. Versions may differ. Each regular file in the baseline
+must still be a regular file at the exact same case-sensitive path,
+including files in bundled dependencies. Paths are literal. Brackets
+and braces have no special meaning. The baseline_files count includes
+package/package.json. Missing paths give missing-file findings and
+replacements such as hard links give became-non-file. Either triggers
+exit 1. Bad inputs including mismatched names give exit 2.
+
+New paths and content changes alone pass the baseline comparison.
+The other requested checks and normal dependency checks still apply to
+the candidate. Use npm diff to inspect edits. Review intentional removals
+before adopting a new baseline. This cannot detect a path already absent
+from both archives or guarantee that imports work after installation.
+
 ## Limits and tests
 
 Use trusted npm pack output with canonical package/ paths. The scanner
