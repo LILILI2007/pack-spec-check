@@ -184,6 +184,27 @@ class Packed(unittest.TestCase):
                          ["import-case", "not-exported", "import-missing"])
         self.assertEqual(result["findings"][0]["alternatives"], ["package/dist/Thing.js"])
 
+    def test_condition_limits(self):
+        self.write((scan.ROOT, {"exports": "./ok.js"}))
+        self.run_cli(2, "--condition", "development")
+        for names in [["--help"], ["a,b"], ["x" * 65], ["dev"] * 33, [""]]:
+            with self.assertRaisesRegex(ValueError, "condition names"):
+                scan.inspect_archive(self.path, probes=["."], conditions=names)
+
+    def test_extra_conditions(self):
+        self.need_node()
+        dev = {"react-server": "./server/*.js", "default": "./dist/*.js"}
+        exports = {"./*": {"development": dev, "node": "./dist/*.js"}}
+        self.write((scan.ROOT, {"exports": exports}), ("package/dist/b.js", b""),
+                   ("package/server/a.js", b""))
+        args = ["--probe-import", "./b"]
+        self.assertNotIn("conditions", json.loads(self.run_cli(0, *args, "--json")))
+        self.run_cli(0, *args, "--condition", "development")
+        result = json.loads(self.run_cli(1, *args, "--condition", "react-server",
+                                         "--condition", "development", "--json"))
+        self.assertEqual(result["conditions"], ["react-server", "development"])
+        self.assertEqual(result["findings"][0]["target"], "package/server/b.js")
+
     def test_conditions(self):
         self.need_node()
         self.write((scan.ROOT, {"exports": {"require": "./a.cjs", "import": "./a.mjs"}}),

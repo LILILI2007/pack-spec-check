@@ -250,9 +250,26 @@ use `./helpers/enum`. Repeat for up to 256 concrete requests. Use
 ASCII letters, digits, underscores, dots, @, plus, hyphens and slashes.
 Paths must have nonempty components and cannot traverse directories.
 
+For a wildcard export with a separate development build, check a
+documented subpath in both builds. A partial build may include
+`dev/a.js` but omit `dev/b.js` even when both exist under `dist/`.
+
+```sh
+python pack_spec_check.py example-1.0.0.tgz --probe-import ./b
+python pack_spec_check.py example-1.0.0.tgz --probe-import ./b --condition development --json
+```
+
+Each `--condition NAME` adds a [Node condition](https://nodejs.org/api/packages.html#resolving-user-conditions)
+to all probes in the invocation. Multiple flags activate together.
+Export key order controls priority. Node's usual ESM conditions remain
+active, so adding `browser` does not simulate a bundler. Use up to 32
+names of 1–64 ASCII characters, starting with a letter and continuing
+with letters, digits, dots, underscores or hyphens. JSON includes
+`conditions` only when extra names are supplied.
+
 The scanner writes a temporary package.json containing only a synthetic
 name and the exports value. It runs its own Node helper with
-`import.meta.resolve` under the default ESM conditions, then compares
+`import.meta.resolve` under the selected ESM conditions, then compares
 the resulting path against regular files in the archive. No package
 code runs. No archive member is unpacked. Use trusted local npm packs.
 
@@ -263,7 +280,7 @@ code runs. No archive member is unpacked. Use trusted local npm packs.
 
 JSON includes `imports_checked`. Resolution errors such as invalid
 targets, unsupported input and unavailable Node give exit 2. This
-checks only the requested paths. CommonJS, custom conditions, actual
+checks only the requested paths. CommonJS, actual
 module evaluation, transitive imports and legacy main resolution are
 outside scope. Node version and platform can affect resolution.
 

@@ -217,7 +217,7 @@ console.log(JSON.stringify(output))
 """
 
 
-def check_imports(obj, files, rows, requests):
+def check_imports(obj, files, rows, requests, conditions=()):
     exports = obj.get("exports")
     if not isinstance(exports, (dict, list, str)) or len(requests) > 256:
         raise ValueError("expected root exports and up to 256 import probes")
@@ -233,7 +233,8 @@ def check_imports(obj, files, rows, requests):
         manifest = dict(name="packed-probe", exports=exports)
         Path(folder, "package.json").write_text(json.dumps(manifest), encoding="ascii")
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NODE_")}
-        result = subprocess.run([node, "--input-type=module", "-e", RESOLVE], cwd=folder,
+        flags = ["--conditions=" + name for name in conditions]
+        result = subprocess.run([node, *flags, "--input-type=module", "-e", RESOLVE], cwd=folder,
                                 input=json.dumps(requests).encode(), env=env,
                                 capture_output=True, timeout=15)
         if result.returncode:
@@ -377,7 +378,13 @@ def require_staged(source, prefix, suffixes, files, rows):
 
 def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
                     bundle_tree=False, node_bins=False, skill_links=False, probes=(),
-                    archive_links=False, baseline=None, require_tree=None, suffixes=()):
+                    archive_links=False, baseline=None, require_tree=None, suffixes=(),
+                    conditions=()):
+    if conditions and not probes:
+        raise ValueError("--condition requires --probe-import")
+    if len(conditions) > 32 or any(not re.fullmatch("[A-Za-z][A-Za-z0-9_.-]{0,63}", name)
+                                   for name in conditions):
+        raise ValueError("expected up to 32 simple condition names (1-64 characters)")
     manifests, paths, files, issues, docs, links = read_archive(
         filename, nested=nested, bundle_tree=bundle_tree, node_bins=node_bins,
         skill_links=skill_links, archive_links=archive_links,
@@ -435,7 +442,9 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
         report["skill_documents"] = len(docs)
         report["skill_links_checked"] = check_skills(docs, files, rows)
     if probes:
-        check_imports(manifests[ROOT], files, rows, probes)
+        check_imports(manifests[ROOT], files, rows, probes, conditions)
+        if conditions:
+            report["conditions"] = list(conditions)
         report["imports_checked"] = len(probes)
     return report
 
@@ -462,6 +471,8 @@ def main():
                         help="require every regular path from a previous archive of the same package")
     parser.add_argument("--archive-links", action="store_true",
                         help="flag tar hard links and symbolic links that installs may omit")
+    parser.add_argument("--condition", action="append", default=[], metavar="NAME",
+                        help="add a Node condition to all import probes (repeatable)")
     parser.add_argument("--probe-import", action="append", default=[], metavar="SUBPATH",
                         help="check a concrete root exports subpath with Node 22+ (repeatable)")
     parser.add_argument("--json", action="store_true")
@@ -470,7 +481,7 @@ def main():
         report = inspect_archive(args.archive, args.nested, args.allow_bundled_files,
                                  args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links,
                                  args.probe_import, args.archive_links, args.baseline,
-                                 args.require_tree, args.suffix)
+                                 args.require_tree, args.suffix, args.condition)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError, RecursionError,
             subprocess.SubprocessError) as error:
         print(ascii(str(error)), file=sys.stderr)
@@ -503,6 +514,8 @@ def main():
             print("Baseline files:", report["baseline_files"])
         if args.probe_import:
             print("Imports:", report["imports_checked"])
+            if args.condition:
+                print("Additional conditions:", ", ".join(args.condition))
         if args.skill_links:
             print("Skill documents:", report["skill_documents"], "Links:", report["skill_links_checked"])
         if args.node_bins:
