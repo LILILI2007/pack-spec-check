@@ -314,7 +314,27 @@ def check_wasm(targets, files, rows):
         rows.append(dict(field="wasm", kind=kind, path=path))
 
 
+def compare_member(tar, member, local, changed, keep):
+    # The tar stream cannot rewind. Retain only what other checks need.
+    if member.name.endswith("/package.json") and member.size > MAX_MANIFEST:
+        raise ValueError("manifest limit exceeded")
+    saved = bytearray()
+    with tar.extractfile(member) as stream, local.open("rb") as source:
+        while True:
+            block = stream.read(65536)
+            if block != source.read(65536):
+                changed.add(member.name)
+            if not block:
+                break
+            if keep:
+                saved.extend(block)
+            elif not saved:
+                saved.extend(block[:64])
+    return bytes(saved)
+
+
 def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False, wasm=None,
+                 comparison=None,
                  skill_links=False, archive_links=False, inventory=False, portable_node_bins=False):
     links = []
     files = {}
@@ -342,14 +362,23 @@ def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False, 
                 wasm_bytes += member.size
                 if wasm_bytes > WASM_LIMIT:
                     raise ValueError("selected WebAssembly files exceed 64 MiB")
-                with tar.extractfile(member) as stream:
-                    wasm[name] = stream.read()
             if is_doc:
                 doc_bytes += member.size
                 if not member.isfile() or member.size > MAX_MANIFEST or doc_bytes > MAX_TOTAL:
                     raise ValueError("invalid or oversized skill document")
-                with tar.extractfile(member) as stream:
-                    raw = stream.read()
+            selected_wasm = bool(wasm and name in wasm and member.isfile())
+            cached = None
+            if comparison and member.isfile() and name in comparison[0]:
+                cached = compare_member(tar, member, comparison[0][name], comparison[1],
+                                        is_doc or selected_wasm or name.endswith("/package.json"))
+            if selected_wasm or is_doc:
+                raw = cached
+                if raw is None:
+                    with tar.extractfile(member) as stream:
+                        raw = stream.read()
+            if selected_wasm:
+                wasm[name] = raw
+            if is_doc:
                 docs[name] = raw.decode("utf-8-sig")
             if node_bins:
                 if name in issues:
@@ -362,6 +391,8 @@ def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False, 
                     issues[name] = bin_issue(wasm[name][:64], portable_node_bins)
                 elif name.endswith("/package.json"):
                     issues[name] = "manifest-bin"
+                elif cached is not None:
+                    issues[name] = bin_issue(cached[:64], portable_node_bins)
                 else:
                     with tar.extractfile(member) as stream:
                         issues[name] = bin_issue(stream.read(64), portable_node_bins)
@@ -378,11 +409,13 @@ def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False, 
             total += member.size
             if member.size > MAX_MANIFEST or total > MAX_TOTAL:
                 raise ValueError("manifest limit exceeded")
-            with tar.extractfile(member) as stream:
-                try:
-                    obj = json.loads(stream.read().decode("utf-8-sig"), object_pairs_hook=unique)
-                except (ValueError, RecursionError) as exc:
-                    raise ValueError("invalid or duplicate-key JSON in " + name) from exc
+            if cached is None:
+                with tar.extractfile(member) as stream:
+                    cached = stream.read()
+            try:
+                obj = json.loads(cached.decode("utf-8-sig"), object_pairs_hook=unique)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError("invalid or duplicate-key JSON in " + name) from exc
             if not isinstance(obj, dict):
                 raise ValueError("expected object in " + name)
             manifests[name] = obj
@@ -407,7 +440,7 @@ def compare_files(baseline, name, files, rows):
     return len(required)
 
 
-def require_staged(source, prefix, suffixes, files, rows):
+def staged_files(source, prefix, suffixes):
     if not source or (prefix != "." and ("\\" in prefix or ":" in prefix or
             any(part in ("", ".", "..") for part in prefix.split("/")))):
         raise ValueError("expected a staging directory and package-relative prefix")
@@ -416,7 +449,7 @@ def require_staged(source, prefix, suffixes, files, rows):
     base = "package/" if prefix == "." else "package/" + prefix + "/"
     root = Path(source)
     pending = [root]
-    required = []
+    required = {}
     visited = 0
     while pending:
         path = pending.pop()
@@ -434,20 +467,31 @@ def require_staged(source, prefix, suffixes, files, rows):
         elif path == root or not stat.S_ISREG(info.st_mode):
             raise ValueError("expected staging directory containing regular files")
         elif not suffixes or path.name.endswith(tuple(suffixes)):
-            required.append(base + path.relative_to(root).as_posix())
+            required[base + path.relative_to(root).as_posix()] = path
     if not required:
         raise ValueError("no staging files selected")
+    return required
+
+
+def require_staged(required, files, rows, changed):
     for path in sorted(required):
         if not files.get(path):
             kind = "not-regular" if path in files else "missing-file"
             rows.append(dict(field="staging", kind=kind, path=path))
+        elif path in changed:
+            rows.append(dict(field="staging", kind="content-mismatch", path=path))
     return len(required)
 
 
 def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
                     bundle_tree=False, node_bins=False, skill_links=False, probes=(),
                     archive_links=False, baseline=None, require_tree=None, suffixes=(),
-                    conditions=(), require_probes=(), portable_node_bins=False, require_wasm=()):
+                    conditions=(), require_probes=(), portable_node_bins=False, require_wasm=(),
+                    tree_bytes=False):
+    if tree_bytes and require_tree is None:
+        raise ValueError("--tree-bytes requires --require-tree")
+    staged = staged_files(*require_tree, suffixes) if require_tree is not None else {}
+    changed = set()
     wasm = wasm_targets(require_wasm)
     node_bins = node_bins or portable_node_bins
     if conditions and not (probes or require_probes):
@@ -458,6 +502,7 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
     manifests, paths, files, issues, docs, links = read_archive(
         filename, nested=nested, bundle_tree=bundle_tree, node_bins=node_bins,
         skill_links=skill_links, archive_links=archive_links, wasm=wasm,
+        comparison=(staged, changed) if tree_bytes else None,
         portable_node_bins=portable_node_bins,
         inventory=bool(probes or require_probes) or baseline is not None or require_tree is not None)
     rows = []
@@ -496,7 +541,9 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
         check_wasm(wasm, files, rows)
         report["wasm_checked"] = len(wasm)
     if require_tree is not None:
-        report["staged_files"] = require_staged(*require_tree, suffixes, files, rows)
+        report["staged_files"] = require_staged(staged, files, rows, changed)
+        if tree_bytes:
+            report["tree_bytes"] = True
     elif suffixes:
         raise ValueError("--suffix requires --require-tree")
     if baseline is not None:
@@ -544,6 +591,8 @@ def main():
                         help="check relative Markdown document links under skills/<name>/")
     parser.add_argument("--require-tree", nargs=2, metavar=("DIR", "PREFIX"),
                         help="require staging files under a package-relative prefix")
+    parser.add_argument("--tree-bytes", action="store_true",
+                        help="also compare exact contents of --require-tree files")
     parser.add_argument("--suffix", action="append", default=[],
                         help="select literal staging filename suffix, repeatable")
     parser.add_argument("--baseline", metavar="PREVIOUS.tgz",
@@ -565,7 +614,8 @@ def main():
                                  args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links,
                                  args.probe_import, args.archive_links, args.baseline,
                                  args.require_tree, args.suffix, args.condition, args.probe_require,
-                                 portable_node_bins=args.portable_node_bins, require_wasm=args.require_wasm)
+                                 portable_node_bins=args.portable_node_bins, require_wasm=args.require_wasm,
+                                 tree_bytes=args.tree_bytes)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError, RecursionError,
             subprocess.SubprocessError) as error:
         print(ascii(str(error)), file=sys.stderr)

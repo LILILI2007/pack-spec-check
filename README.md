@@ -403,7 +403,24 @@ package/dist/blog/[slug].js. Use a dot for the package root. The prefix
 uses forward slashes. Selection is recursive and case sensitive, including
 hidden files. Suffixes are literal endings. Omit them to require all files.
 This models your release requirements independently of npm ignore rules.
-File contents and extra archive entries are outside this comparison.
+By default only paths are checked. Extra archive entries are allowed.
+
+To catch stale output under the right filename, compare against a fresh
+build kept separate from the directory used to pack the candidate.
+For an example of how stale JavaScript can change a return value, see
+[jmri-client #19](https://github.com/yamanote1138/jmri-client/issues/19).
+
+~~~sh
+python pack_spec_check.py candidate.tgz --require-tree ./fresh dist --suffix .js --tree-bytes --json
+~~~
+
+This compares fresh/index.js with package/dist/index.js byte for byte.
+Differences give a content-mismatch finding and exit 1. JSON includes
+tree_bytes set to true in this mode. The tool reads the files directly
+without executing them. Line endings, embedded timestamps and generated
+paths count as differences. Select deterministic files and use the same
+build settings. Comparing two stale copies cannot detect a missed build.
+Selected package.json files are limited to 1 MiB each.
 
 The staged_files count covers selected regular files. Missing names
 and non-regular replacements give staging findings and exit 1. Empty

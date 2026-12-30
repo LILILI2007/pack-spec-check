@@ -88,6 +88,33 @@ class Packed(unittest.TestCase):
         self.assertEqual([r["path"] for r in report["findings"]],
                          ["package/dist/blog/[id].js", "package/dist/{x,y}.vue"])
 
+    def test_tree_bytes(self):
+        stage = self.stage("a.bin", "b.bin", "c.bin", "missing.bin", "ignored")
+        block = b"\xff" * 65536
+        (stage / "a.bin").write_bytes(block + b"x")
+        (stage / "b.bin").write_bytes(block + b"x")
+        self.write((scan.ROOT, {}), ("package/a.bin", block + b"y"),
+                   ("package/b.bin", block), ("package/c.bin", b"x"))
+        report = json.loads(self.run_cli(1, "--require-tree", stage, ".", "--suffix",
+                                         ".bin", "--tree-bytes", "--json"))
+        self.assertTrue(report["tree_bytes"])
+        self.assertEqual(report["staged_files"], 4)
+        self.assertEqual([r["kind"] for r in report["findings"]],
+                         ["content-mismatch"] * 3 + ["missing-file"])
+
+    def test_tree_bytes_shared_stream(self):
+        items = {"package.json": b'{"bin":{"test":"cli.js"}}',
+                 "cli.js": b"#!/usr/bin/env node\n" + b"x" * 100,
+                 "empty": b"", "skills/demo/SKILL.md": b"# Test\n" * 100,
+                 "test.wasm": b"\0asm\x01\0\0\0"}
+        stage = self.stage(*items)
+        for name, data in items.items():
+            (stage / name).write_bytes(data)
+        self.write(*[("package/" + k, v) for k, v in items.items()])
+        self.run_cli(0, "--require-tree", stage, ".", "--tree-bytes", "--skill-links",
+                     "--node-bins", "--require-wasm", "test.wasm")
+        self.run_cli(2, "--tree-bytes")
+
     def test_staged_root(self):
         self.write((scan.ROOT, {}), ("package/a.js", b"edited"))
         self.run_cli(0, "--require-tree", self.stage("a.js"), ".")
