@@ -293,6 +293,32 @@ class Packed(unittest.TestCase):
         obj = json.loads(self.run_cli(0, "--node-bins", "--json"))
         self.assertEqual(obj["bins_checked"], 2)
 
+    def test_portable_implicit(self):
+        self.write(("package/cli", b"#!/usr/bin/env node\r\n"),
+                   (scan.ROOT, {"name": "x", "bin": "cli"}))
+        obj = json.loads(self.run_cli(1, "--portable-node-bins", "--json"))
+        self.assertEqual(obj["bins_checked"], 1)
+        self.assertEqual([r["kind"] for r in obj["findings"]], ["crlf-shebang"])
+
+    def test_portable_body_crlf(self):
+        self.write((scan.ROOT, {"bin": {"x": "cli"}}),
+                   ("package/cli", b"#!/usr/bin/env node\nconsole.log(1)\r\n"))
+        self.assertIn(b"Root bins checked: 1", self.run_cli(0, "--portable-node-bins"))
+
+    def test_portable_mixed(self):
+        self.write((scan.ROOT, {"bin": {"a": "cli", "b": "absent", "c": "ok"}}),
+                   ("package/cli", b"#!/usr/bin/env node\r\n"),
+                   ("package/ok", b"#!/usr/bin/env node"))
+        obj = scan.inspect_archive(self.path, portable_node_bins=True)
+        self.assertEqual(obj["bins_checked"], 3)
+        self.assertEqual(sorted(i["kind"] for i in obj["findings"]),
+                         ["crlf-shebang", "missing-bin"])
+
+    def test_portable_priority(self):
+        self.write((scan.ROOT, {"bin": {"a": "cli"}}),
+                   ("package/cli", b"\xef\xbb\xbf#!/usr/bin/env node\r\n"))
+        self.assertIn(b"bin-bom", self.run_cli(1, "--portable-node-bins", "--node-bins"))
+
     def test_node_bins_string(self):
         self.write((scan.ROOT, {"name": "@scope/test", "bin": "./cli.cjs"}))
         self.run_cli(0)

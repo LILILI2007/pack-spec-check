@@ -194,6 +194,16 @@ file beginning at byte zero with the exact line `#!/usr/bin/env node`.
 LF, CRLF and end of file are accepted. CRLF worked in the tested npm
 11.16.0 Windows installation. Prefer LF for direct Unix execution.
 
+Use `--portable-node-bins` instead of `--node-bins` to also flag a CRLF
+first line as `crlf-shebang`. For example, run
+`python pack_spec_check.py example-1.0.0.tgz --portable-node-bins --json`.
+Some installers fix this line while other launch paths can pass the carriage
+return to env as part of the program name (see [vlt #2405](https://github.com/vltpkg/vltpkg/issues/2405)).
+Set LF in the generator or use `bin/*.js text eol=lf` in `.gitattributes`,
+check the actual working tree, then rebuild and inspect the new tarball.
+CRLF in the script body is fine. This flag checks bytes, not execute bits
+or the availability of Node.
+
 * Fix `bin-bom`, `empty-bin` or `missing-shebang` in generated files
   before packing. Check build output and package file selection for
   `missing-bin`. Links and manifest targets report `non-file-bin` and

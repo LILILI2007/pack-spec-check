@@ -111,7 +111,7 @@ def check_tree(names, manifests, rows):
     return len(seen), edges
 
 
-def bin_issue(header):
+def bin_issue(header, portable=False):
     if not header:
         return "empty-bin"
     if header.startswith(b"\xef\xbb\xbf"):
@@ -120,6 +120,8 @@ def bin_issue(header):
         return "missing-shebang"
     if not re.match(rb"^#!/usr/bin/env node(?:\r?\n|\Z)", header):
         return "other-shebang"
+    if portable and header.startswith(b"#!/usr/bin/env node\r\n"):
+        return "crlf-shebang"
     return None
 
 
@@ -273,7 +275,7 @@ def check_imports(obj, files, rows, requests, conditions=(), field="import"):
 
 
 def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False,
-                 skill_links=False, archive_links=False, inventory=False):
+                 skill_links=False, archive_links=False, inventory=False, portable_node_bins=False):
     links = []
     files = {}
     docs = {}
@@ -308,12 +310,12 @@ def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False,
                 if not member.isfile():
                     issues[name] = "non-file-bin"
                 elif is_doc:
-                    issues[name] = bin_issue(raw[:64])
+                    issues[name] = bin_issue(raw[:64], portable_node_bins)
                 elif name.endswith("/package.json"):
                     issues[name] = "manifest-bin"
                 else:
                     with tar.extractfile(member) as stream:
-                        issues[name] = bin_issue(stream.read(64))
+                        issues[name] = bin_issue(stream.read(64), portable_node_bins)
             if not name.endswith("/package.json"):
                 continue
             if not name.startswith("package/") or "\\" in name or any(
@@ -396,7 +398,8 @@ def require_staged(source, prefix, suffixes, files, rows):
 def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
                     bundle_tree=False, node_bins=False, skill_links=False, probes=(),
                     archive_links=False, baseline=None, require_tree=None, suffixes=(),
-                    conditions=(), require_probes=()):
+                    conditions=(), require_probes=(), portable_node_bins=False):
+    node_bins = node_bins or portable_node_bins
     if conditions and not (probes or require_probes):
         raise ValueError("--condition requires --probe-import or --probe-require")
     if len(conditions) > 32 or any(not re.fullmatch("[A-Za-z][A-Za-z0-9_.-]{0,63}", name)
@@ -405,6 +408,7 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
     manifests, paths, files, issues, docs, links = read_archive(
         filename, nested=nested, bundle_tree=bundle_tree, node_bins=node_bins,
         skill_links=skill_links, archive_links=archive_links,
+        portable_node_bins=portable_node_bins,
         inventory=bool(probes or require_probes) or baseline is not None or require_tree is not None)
     rows = []
     checked = 0
@@ -479,6 +483,8 @@ def main():
                         help="check root bundle declarations for missing package manifests")
     parser.add_argument("--bundle-tree", action="store_true",
                         help="also require transitive dependencies of root bundles in the archive")
+    parser.add_argument("--portable-node-bins", action="store_true",
+                        help="include --node-bins and reject CRLF on the shebang line")
     parser.add_argument("--node-bins", action="store_true",
                         help="require the standard env node shebang in root bin targets")
     parser.add_argument("--skill-links", action="store_true",
@@ -503,7 +509,8 @@ def main():
         report = inspect_archive(args.archive, args.nested, args.allow_bundled_files,
                                  args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links,
                                  args.probe_import, args.archive_links, args.baseline,
-                                 args.require_tree, args.suffix, args.condition, args.probe_require)
+                                 args.require_tree, args.suffix, args.condition, args.probe_require,
+                                 portable_node_bins=args.portable_node_bins)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError, RecursionError,
             subprocess.SubprocessError) as error:
         print(ascii(str(error)), file=sys.stderr)
@@ -542,7 +549,7 @@ def main():
             print("Additional conditions:", ", ".join(args.condition))
         if args.skill_links:
             print("Skill documents:", report["skill_documents"], "Links:", report["skill_links_checked"])
-        if args.node_bins:
+        if args.node_bins or args.portable_node_bins:
             print("Root bins checked:", report["bins_checked"])
         if args.bundle_tree:
             print("Bundle packages:", report["bundle_packages"], "Required edges:", report["bundle_edges"])
