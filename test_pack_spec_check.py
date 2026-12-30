@@ -32,6 +32,44 @@ class Packed(unittest.TestCase):
         self.assertNotIn(b"Traceback", proc.stderr)
         return proc.stdout
 
+    def test_wasm_combined(self):
+        good = b"\0asm\x01\0\0\0"
+        self.write((scan.ROOT, {}), ("package/a.wasm", good),
+                   ("package/b.wasm", good + b"\x01\x05"), ("package/C.wasm", good))
+        args = ["--node-bins"]
+        for item in ("a.wasm", "b.wasm", "c.wasm", "other.wasm"):
+            args.extend(["--require-wasm", item])
+        report = json.loads(self.run_cli(1, *args, "--json"))
+        self.assertEqual(report["wasm_checked"], 4)
+        self.assertEqual([r["kind"] for r in report["findings"]],
+                         ["invalid-or-unsupported-wasm", "wasm-case", "missing-wasm"])
+        self.assertIn(b"WebAssembly files: 1", self.run_cli(0, "--require-wasm", "a.wasm"))
+
+    def test_wasm_non_file(self):
+        with tarfile.open(self.path, "w:gz") as tar:
+            manifest = tarfile.TarInfo(scan.ROOT)
+            manifest.size = 2
+            tar.addfile(manifest, io.BytesIO(b"{}"))
+            link = tarfile.TarInfo("package/link.wasm")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "target.wasm"
+            tar.addfile(link)
+        report = scan.inspect_archive(self.path, require_wasm=["link.wasm"])
+        self.assertEqual(report["findings"][0]["kind"], "not-regular")
+
+    def test_wasm_paths_and_limits(self):
+        for request in (["../a.wasm"], ["./a.wasm"], ["/a.wasm"], ["a\\b.wasm"],
+                        ["C:a.wasm"], ["a.js"], ["a.wasm"] * 2, [f"{i}.wasm" for i in range(17)]):
+            with self.assertRaises(ValueError):
+                scan.wasm_targets(request)
+        self.write((scan.ROOT, {}), ("package/a.wasm", b"x"), ("package/b.wasm", b"x"))
+        with patch.object(scan, "WASM_LIMIT", 1), self.assertRaises(ValueError):
+            scan.inspect_archive(self.path, require_wasm=["a.wasm", "b.wasm"])
+        with patch.object(scan.shutil, "which", return_value=None), self.assertRaises(ValueError):
+            scan.inspect_archive(self.path, require_wasm=["a.wasm"])
+        self.write((scan.ROOT, {}), ("package/a.wasm", b"x"), ("package/a.wasm", b"y"))
+        self.run_cli(2, "--require-wasm", "a.wasm")
+
     def stage(self, *names):
         stage = self.path.parent / "build"
         stage.mkdir()

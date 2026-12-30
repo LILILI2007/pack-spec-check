@@ -309,6 +309,36 @@ checks only the requested paths. CommonJS, actual
 module evaluation, transitive imports and legacy main resolution are
 outside scope. Node version and platform can affect resolution.
 
+## Verify WebAssembly assets in the published tarball
+
+A JavaScript entry point can resolve even when the WebAssembly file
+it loads was left out of the package. See [rapid-fuzzy #715](https://github.com/derodero24/rapid-fuzzy/issues/715)
+and [syntaqlite #189](https://github.com/LalitMaganti/syntaqlite/issues/189).
+Run this on the tarball from your release build using a trusted Node.js
+on PATH with the WebAssembly features you target.
+
+~~~sh
+python pack_spec_check.py example-1.0.0.tgz --require-wasm dist/core.wasm --json
+~~~
+
+Repeat the option for each required module. Supply exact package-relative
+paths with forward slashes, without a leading `./` or `package/`. The
+scanner checks regular archive members and sends their bytes to Node's
+[WebAssembly.validate](https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/JavaScript_interface/validate_static)
+without instantiating the module. It never consults the build directory.
+The JSON count `wasm_checked` includes every requested path.
+
+* Exit 1 findings include `missing-wasm`, `wasm-case` (only a differently
+  cased file exists), `not-regular` and `invalid-or-unsupported-wasm`.
+  For the last finding, check for placeholder text, truncated files or
+  features unavailable in the selected Node runtime.
+* Exit 2 covers invalid inputs, duplicate archive paths, missing Node,
+  validator failures and limits. Use up to 16 unique .wasm paths and
+  64 MiB of selected files in total. Each Node process has 15 seconds.
+
+A valid module may still export the wrong API or require unavailable
+imports. Test the installed package in the intended runtime as well.
+
 ## Catch files lost during installation
 
 Run this before publishing packages built from hard-linked staging

@@ -274,12 +274,53 @@ def check_imports(obj, files, rows, requests, conditions=(), field="import"):
 
 
 
-def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False,
+WASM_LIMIT = 64 * 1024 ** 2
+VALIDATE_WASM = """
+const bytes = require('node:fs').readFileSync(0);
+process.stdout.write(WebAssembly.validate(bytes) ? 'valid' : 'invalid');
+"""
+
+
+def wasm_targets(requests):
+    targets = {}
+    for value in requests:
+        path = "package/" + value
+        if (not value.lower().endswith(".wasm") or "\\" in value or ":" in value
+                or "\0" in value or any(p in ("", ".", "..") for p in value.split("/"))
+                or path in targets or len(targets) >= 16):
+            raise ValueError("expected up to 16 unique package-relative .wasm paths")
+        targets[path] = None
+    return targets
+
+
+def check_wasm(targets, files, rows):
+    node = shutil.which("node")
+    if not node:
+        raise ValueError("--require-wasm needs Node.js with WebAssembly support")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NODE_")}
+    folded = {name.casefold() for name, regular in files.items() if regular}
+    for path, raw in targets.items():
+        if raw is None:
+            kind = "not-regular" if path in files else (
+                "wasm-case" if path.casefold() in folded else "missing-wasm")
+        else:
+            result = subprocess.run([node, "--input-type=commonjs", "-e", VALIDATE_WASM],
+                                    input=raw, env=env, capture_output=True, timeout=15)
+            if result.returncode or result.stdout not in (b"valid", b"invalid"):
+                raise ValueError("cannot validate WebAssembly with Node.js")
+            if result.stdout == b"valid":
+                continue
+            kind = "invalid-or-unsupported-wasm"
+        rows.append(dict(field="wasm", kind=kind, path=path))
+
+
+def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False, wasm=None,
                  skill_links=False, archive_links=False, inventory=False, portable_node_bins=False):
     links = []
     files = {}
     docs = {}
     doc_bytes = 0
+    wasm_bytes = 0
     issues = {}
     manifests = {}
     paths = set()
@@ -293,10 +334,16 @@ def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False,
             if archive_links and (member.islnk() or member.issym()):
                 links.append(dict(field="archive-link", path=name, target=member.linkname,
                                   kind="hardlink" if member.islnk() else "symlink"))
-            if skill_links or inventory or archive_links:
+            if skill_links or inventory or archive_links or wasm:
                 if name in files:
                     raise ValueError("duplicate archive path")
                 files[name] = member.isfile()
+            if wasm and name in wasm and member.isfile():
+                wasm_bytes += member.size
+                if wasm_bytes > WASM_LIMIT:
+                    raise ValueError("selected WebAssembly files exceed 64 MiB")
+                with tar.extractfile(member) as stream:
+                    wasm[name] = stream.read()
             if is_doc:
                 doc_bytes += member.size
                 if not member.isfile() or member.size > MAX_MANIFEST or doc_bytes > MAX_TOTAL:
@@ -311,6 +358,8 @@ def read_archive(filename, *, nested=False, bundle_tree=False, node_bins=False,
                     issues[name] = "non-file-bin"
                 elif is_doc:
                     issues[name] = bin_issue(raw[:64], portable_node_bins)
+                elif wasm and name in wasm:
+                    issues[name] = bin_issue(wasm[name][:64], portable_node_bins)
                 elif name.endswith("/package.json"):
                     issues[name] = "manifest-bin"
                 else:
@@ -398,7 +447,8 @@ def require_staged(source, prefix, suffixes, files, rows):
 def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
                     bundle_tree=False, node_bins=False, skill_links=False, probes=(),
                     archive_links=False, baseline=None, require_tree=None, suffixes=(),
-                    conditions=(), require_probes=(), portable_node_bins=False):
+                    conditions=(), require_probes=(), portable_node_bins=False, require_wasm=()):
+    wasm = wasm_targets(require_wasm)
     node_bins = node_bins or portable_node_bins
     if conditions and not (probes or require_probes):
         raise ValueError("--condition requires --probe-import or --probe-require")
@@ -407,7 +457,7 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
         raise ValueError("expected up to 32 simple condition names (1-64 characters)")
     manifests, paths, files, issues, docs, links = read_archive(
         filename, nested=nested, bundle_tree=bundle_tree, node_bins=node_bins,
-        skill_links=skill_links, archive_links=archive_links,
+        skill_links=skill_links, archive_links=archive_links, wasm=wasm,
         portable_node_bins=portable_node_bins,
         inventory=bool(probes or require_probes) or baseline is not None or require_tree is not None)
     rows = []
@@ -442,6 +492,9 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
                 rows.append(dict(manifest=name, field=field, dependency=dep,
                                  kind=kind, bundle_declared=declared, adjacent_manifest=present))
     report = dict(manifests=len(manifests), checked=checked, allowed=allowed, findings=rows)
+    if wasm:
+        check_wasm(wasm, files, rows)
+        report["wasm_checked"] = len(wasm)
     if require_tree is not None:
         report["staged_files"] = require_staged(*require_tree, suffixes, files, rows)
     elif suffixes:
@@ -503,6 +556,8 @@ def main():
                         help="check a CommonJS exports subpath with Node 22+ (repeatable)")
     parser.add_argument("--probe-import", action="append", default=[], metavar="SUBPATH",
                         help="check a concrete root exports subpath with Node 22+ (repeatable)")
+    parser.add_argument("--require-wasm", action="append", default=[], metavar="PATH",
+                        help="validate a packed .wasm file with Node.js (repeatable)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
@@ -510,7 +565,7 @@ def main():
                                  args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links,
                                  args.probe_import, args.archive_links, args.baseline,
                                  args.require_tree, args.suffix, args.condition, args.probe_require,
-                                 portable_node_bins=args.portable_node_bins)
+                                 portable_node_bins=args.portable_node_bins, require_wasm=args.require_wasm)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError, RecursionError,
             subprocess.SubprocessError) as error:
         print(ascii(str(error)), file=sys.stderr)
@@ -519,7 +574,7 @@ def main():
         print(json.dumps(report, indent=2))
     else:
         for row in report["findings"]:
-            if row["field"] in ("baseline", "staging"):
+            if row["field"] in ("baseline", "staging", "wasm"):
                 print(row["field"], row["kind"], ascii(row["path"]))
                 continue
             if row["field"] == "archive-link":
@@ -537,6 +592,8 @@ def main():
             print(ascii(row["manifest"]), row["field"], ascii(row["dependency"]), row["kind"],
                   "bundle-declared=" + str(row["bundle_declared"]),
                   "adjacent-manifest=" + str(row["adjacent_manifest"]))
+        if args.require_wasm:
+            print("WebAssembly files:", report["wasm_checked"])
         if args.require_tree:
             print("Staged files:", report["staged_files"])
         if args.baseline is not None:
