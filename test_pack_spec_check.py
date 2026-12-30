@@ -115,6 +115,27 @@ class Packed(unittest.TestCase):
                      "--node-bins", "--require-wasm", "test.wasm")
         self.run_cli(2, "--tree-bytes")
 
+    def test_unexpected_scope(self):
+        stage = self.stage("new.js")
+        self.write((scan.ROOT, {}), ("package/dist/old.js", b""),
+                   ("package/dist/nested/a.ts", b""), ("package/dist/a.css", b""),
+                   ("package/dist2/a.js", b""), ("package/dist/a.JS", b""))
+        result = json.loads(self.run_cli(1, "--require-tree", stage, "dist",
+                                         "--suffix", ".js", "--suffix", ".ts",
+                                         "--no-extra-files", "--json"))
+        self.assertEqual(result["unexpected_files"], 2)
+        self.assertEqual([(r["kind"], r["path"]) for r in result["findings"]],
+                         [("missing-file", "package/dist/new.js"),
+                          ("unexpected-file", "package/dist/nested/a.ts"),
+                          ("unexpected-file", "package/dist/old.js")])
+
+    def test_unexpected_root(self):
+        self.write((scan.ROOT, {}), ("package/.hidden", b""))
+        stage = self.stage("package.json")
+        self.assertIn(b".hidden", self.run_cli(1, "--require-tree", stage, ".",
+                                               "--no-extra-files"))
+        self.run_cli(2, "--no-extra-files")
+
     def test_staged_root(self):
         self.write((scan.ROOT, {}), ("package/a.js", b"edited"))
         self.run_cli(0, "--require-tree", self.stage("a.js"), ".")

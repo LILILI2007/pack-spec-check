@@ -487,7 +487,9 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
                     bundle_tree=False, node_bins=False, skill_links=False, probes=(),
                     archive_links=False, baseline=None, require_tree=None, suffixes=(),
                     conditions=(), require_probes=(), portable_node_bins=False, require_wasm=(),
-                    tree_bytes=False):
+                    tree_bytes=False, no_extra_files=False):
+    if no_extra_files and require_tree is None:
+        raise ValueError("--no-extra-files requires --require-tree")
     if tree_bytes and require_tree is None:
         raise ValueError("--tree-bytes requires --require-tree")
     staged = staged_files(*require_tree, suffixes) if require_tree is not None else {}
@@ -544,6 +546,16 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
         report["staged_files"] = require_staged(staged, files, rows, changed)
         if tree_bytes:
             report["tree_bytes"] = True
+        if no_extra_files:
+            prefix = require_tree[1]
+            base = "package/" if prefix == "." else "package/" + prefix + "/"
+            endings = tuple(suffixes)
+            extras = sorted(path for path, regular in files.items()
+                            if regular and path.startswith(base) and path not in staged
+                            and (not endings or path.endswith(endings)))
+            for path in extras:
+                rows.append(dict(field="staging", kind="unexpected-file", path=path))
+            report["unexpected_files"] = len(extras)
     elif suffixes:
         raise ValueError("--suffix requires --require-tree")
     if baseline is not None:
@@ -591,6 +603,8 @@ def main():
                         help="check relative Markdown document links under skills/<name>/")
     parser.add_argument("--require-tree", nargs=2, metavar=("DIR", "PREFIX"),
                         help="require staging files under a package-relative prefix")
+    parser.add_argument("--no-extra-files", action="store_true",
+                        help="reject additional regular files in the selected --require-tree scope")
     parser.add_argument("--tree-bytes", action="store_true",
                         help="also compare exact contents of --require-tree files")
     parser.add_argument("--suffix", action="append", default=[],
@@ -615,7 +629,7 @@ def main():
                                  args.probe_import, args.archive_links, args.baseline,
                                  args.require_tree, args.suffix, args.condition, args.probe_require,
                                  portable_node_bins=args.portable_node_bins, require_wasm=args.require_wasm,
-                                 tree_bytes=args.tree_bytes)
+                                 tree_bytes=args.tree_bytes, no_extra_files=args.no_extra_files)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError, RecursionError,
             subprocess.SubprocessError) as error:
         print(ascii(str(error)), file=sys.stderr)

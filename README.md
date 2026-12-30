@@ -403,7 +403,7 @@ package/dist/blog/[slug].js. Use a dot for the package root. The prefix
 uses forward slashes. Selection is recursive and case sensitive, including
 hidden files. Suffixes are literal endings. Omit them to require all files.
 This models your release requirements independently of npm ignore rules.
-By default only paths are checked. Extra archive entries are allowed.
+By default only paths are checked and extra archive entries are allowed.
 
 To catch stale output under the right filename, compare against a fresh
 build kept separate from the directory used to pack the candidate.
@@ -421,6 +421,21 @@ without executing them. Line endings, embedded timestamps and generated
 paths count as differences. Select deterministic files and use the same
 build settings. Comparing two stale copies cannot detect a missed build.
 Selected package.json files are limited to 1 MiB each.
+
+Deleting a source file can leave its compiled output behind, as in
+[pr-evidence #54](https://github.com/debrine/pr-evidence/issues/54).
+Use a clean reference build to reject leftover files too.
+
+~~~sh
+python pack_spec_check.py candidate.tgz --require-tree ./fresh dist --suffix .js --no-extra-files --tree-bytes --json
+~~~
+
+An extra dist/old.js gives an unexpected-file finding and exit 1.
+The JSON field unexpected_files counts extra regular files under the
+selected prefix with the selected suffixes. Here dist/old.js.map and
+other/old.js are outside that scope. Omit --tree-bytes to compare just
+the file lists. With a dot prefix and no suffixes, include package.json
+and other npm-added files in the reference. Use --archive-links for links.
 
 The staged_files count covers selected regular files. Missing names
 and non-regular replacements give staging findings and exit 1. Empty
