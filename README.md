@@ -232,7 +232,7 @@ missing skill directory or for installers that copy only part of the package.
 Use canonical archives with unique paths. Limits are 1 MiB per skill
 document, 16 MiB across documents and 20,000 checked links.
 
-## Test concrete ESM imports against a tarball
+## Test ESM and CommonJS exports against a tarball
 
 A wildcard can match some packed files while one documented import
 resolves to the wrong case. Windows can accept that import locally.
@@ -246,7 +246,7 @@ python pack_spec_check.py example-1.0.0.tgz --probe-import . --probe-import ./he
 Requires a trusted Node.js 22+ on PATH and an explicit root `exports`
 map or target. Pass the public subpath as used by a consumer, omitting
 the package name. For example, for `import "example/helpers/enum"`
-use `./helpers/enum`. Repeat for up to 256 concrete requests. Use
+use `./helpers/enum`. Repeat for up to 256 concrete requests per mode. Use
 ASCII letters, digits, underscores, dots, @, plus, hyphens and slashes.
 Paths must have nonempty components and cannot traverse directories.
 
@@ -259,9 +259,18 @@ python pack_spec_check.py example-1.0.0.tgz --probe-import ./b
 python pack_spec_check.py example-1.0.0.tgz --probe-import ./b --condition development --json
 ```
 
+A package may ship its ESM entry but omit its CommonJS build. For
+example, with `{"exports":{"import":"./index.mjs","require":"./index.cjs"}}`
+and only `index.mjs` packed, this reports `require-missing` for
+`package/index.cjs` and exits 1.
+
+```sh
+python pack_spec_check.py example-1.0.0.tgz --probe-import . --probe-require . --json
+```
+
 Each `--condition NAME` adds a [Node condition](https://nodejs.org/api/packages.html#resolving-user-conditions)
 to all probes in the invocation. Multiple flags activate together.
-Export key order controls priority. Node's usual ESM conditions remain
+Export key order controls priority. Node's other built-in conditions remain
 active, so adding `browser` does not simulate a bundler. Use up to 32
 names of 1–64 ASCII characters, starting with a letter and continuing
 with letters, digits, dots, underscores or hyphens. JSON includes
@@ -269,16 +278,22 @@ with letters, digits, dots, underscores or hyphens. JSON includes
 
 The scanner writes a temporary package.json containing only a synthetic
 name and the exports value. It runs its own Node helper with
-`import.meta.resolve` under the selected ESM conditions, then compares
+`import.meta.resolve` under the selected conditions, then compares
 the resulting path against regular files in the archive. No package
 code runs. No archive member is unpacked. Use trusted local npm packs.
 
-* `import-case` lists case-folded alternatives. Fix the export target
+For `--probe-require` the helper models CommonJS export selection by
+enabling `require` and masking `import` keys unless explicitly enabled
+with `--condition import`. This preserves the selected target path even
+when the file is absent. It does not load the target or check whether
+the module format works with your runtime.
+
+* `import-case` or `require-case` lists case-folded alternatives. Fix the export target
   or documented spelling and repack.
-* `import-missing` means no matching regular file was packed.
+* `import-missing` or `require-missing` means no matching regular file was packed.
 * `not-exported` means Node rejected that public subpath.
 
-JSON includes `imports_checked`. Resolution errors such as invalid
+JSON includes `imports_checked` and/or `requires_checked` for the requested modes. Resolution errors such as invalid
 targets, unsupported input and unavailable Node give exit 2. This
 checks only the requested paths. CommonJS, actual
 module evaluation, transitive imports and legacy main resolution are

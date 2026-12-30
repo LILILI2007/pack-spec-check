@@ -217,10 +217,23 @@ console.log(JSON.stringify(output))
 """
 
 
-def check_imports(obj, files, rows, requests, conditions=()):
+def mask_import(value):
+    """Keep export order and object shape, using a condition our CLI cannot enable."""
+    if isinstance(value, list):
+        return [mask_import(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    inactive = "import!"
+    while inactive in value:
+        inactive += "!"
+    return {inactive if key == "import" else key: mask_import(item)
+            for key, item in value.items()}
+
+
+def check_imports(obj, files, rows, requests, conditions=(), field="import"):
     exports = obj.get("exports")
     if not isinstance(exports, (dict, list, str)) or len(requests) > 256:
-        raise ValueError("expected root exports and up to 256 import probes")
+        raise ValueError("expected root exports and up to 256 probes per mode")
     for query in requests:
         if query != "." and (not re.fullmatch(r"\./[A-Za-z0-9_@./+-]+", query)
                              or any(p.lower() in ("", ".", "..", "node_modules")
@@ -228,8 +241,12 @@ def check_imports(obj, files, rows, requests, conditions=()):
             raise ValueError("expected . or a literal ./subpath")
     node = shutil.which("node")
     if not node:
-        raise ValueError("--probe-import needs Node.js 22+")
+        raise ValueError(f"--probe-{field} needs Node.js 22+")
     with tempfile.TemporaryDirectory() as folder:
+        if field == "require":
+            if "import" not in conditions:
+                exports = mask_import(exports)
+            conditions = [*conditions, "require"]
         manifest = dict(name="packed-probe", exports=exports)
         Path(folder, "package.json").write_text(json.dumps(manifest), encoding="ascii")
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NODE_")}
@@ -249,8 +266,8 @@ def check_imports(obj, files, rows, requests, conditions=()):
         if files.get(path):
             continue
         alternatives = sorted(folded.get(path.casefold(), [])) if path else []
-        kind = "not-exported" if path is None else "import-case" if alternatives else "import-missing"
-        rows.append(dict(field="import", request=query, target=path, kind=kind,
+        kind = "not-exported" if path is None else field + ("-case" if alternatives else "-missing")
+        rows.append(dict(field=field, request=query, target=path, kind=kind,
                          alternatives=alternatives))
 
 
@@ -379,16 +396,16 @@ def require_staged(source, prefix, suffixes, files, rows):
 def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bundles=False,
                     bundle_tree=False, node_bins=False, skill_links=False, probes=(),
                     archive_links=False, baseline=None, require_tree=None, suffixes=(),
-                    conditions=()):
-    if conditions and not probes:
-        raise ValueError("--condition requires --probe-import")
+                    conditions=(), require_probes=()):
+    if conditions and not (probes or require_probes):
+        raise ValueError("--condition requires --probe-import or --probe-require")
     if len(conditions) > 32 or any(not re.fullmatch("[A-Za-z][A-Za-z0-9_.-]{0,63}", name)
                                    for name in conditions):
         raise ValueError("expected up to 32 simple condition names (1-64 characters)")
     manifests, paths, files, issues, docs, links = read_archive(
         filename, nested=nested, bundle_tree=bundle_tree, node_bins=node_bins,
         skill_links=skill_links, archive_links=archive_links,
-        inventory=bool(probes) or baseline is not None or require_tree is not None)
+        inventory=bool(probes or require_probes) or baseline is not None or require_tree is not None)
     rows = []
     checked = 0
     allowed = 0
@@ -443,9 +460,12 @@ def inspect_archive(filename, nested=False, allow_bundled_files=False, check_bun
         report["skill_links_checked"] = check_skills(docs, files, rows)
     if probes:
         check_imports(manifests[ROOT], files, rows, probes, conditions)
-        if conditions:
-            report["conditions"] = list(conditions)
         report["imports_checked"] = len(probes)
+    if require_probes:
+        check_imports(manifests[ROOT], files, rows, require_probes, conditions, "require")
+        report["requires_checked"] = len(require_probes)
+    if conditions:
+        report["conditions"] = list(conditions)
     return report
 
 
@@ -472,7 +492,9 @@ def main():
     parser.add_argument("--archive-links", action="store_true",
                         help="flag tar hard links and symbolic links that installs may omit")
     parser.add_argument("--condition", action="append", default=[], metavar="NAME",
-                        help="add a Node condition to all import probes (repeatable)")
+                        help="add a Node condition to all exports probes (repeatable)")
+    parser.add_argument("--probe-require", action="append", default=[], metavar="SUBPATH",
+                        help="check a CommonJS exports subpath with Node 22+ (repeatable)")
     parser.add_argument("--probe-import", action="append", default=[], metavar="SUBPATH",
                         help="check a concrete root exports subpath with Node 22+ (repeatable)")
     parser.add_argument("--json", action="store_true")
@@ -481,7 +503,7 @@ def main():
         report = inspect_archive(args.archive, args.nested, args.allow_bundled_files,
                                  args.check_bundles, args.bundle_tree, args.node_bins, args.skill_links,
                                  args.probe_import, args.archive_links, args.baseline,
-                                 args.require_tree, args.suffix, args.condition)
+                                 args.require_tree, args.suffix, args.condition, args.probe_require)
     except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error, OverflowError, RecursionError,
             subprocess.SubprocessError) as error:
         print(ascii(str(error)), file=sys.stderr)
@@ -496,8 +518,8 @@ def main():
             if row["field"] == "archive-link":
                 print(row["kind"], ascii(row["path"]), "->", ascii(row["target"]))
                 continue
-            if row["field"] == "import":
-                print(ascii(row["request"]), row["kind"], ascii(row["target"]), ascii(row["alternatives"]))
+            if row["field"] in ("require", "import"):
+                print(row["field"], ascii(row["request"]), row["kind"], ascii(row["target"]), ascii(row["alternatives"]))
                 continue
             if row["field"] == "skill-link":
                 print(ascii(row["source"]), row["line"], ascii(row["target"]), row["kind"])
@@ -514,8 +536,10 @@ def main():
             print("Baseline files:", report["baseline_files"])
         if args.probe_import:
             print("Imports:", report["imports_checked"])
-            if args.condition:
-                print("Additional conditions:", ", ".join(args.condition))
+        if args.probe_require:
+            print("Requires:", report["requires_checked"])
+        if args.condition:
+            print("Additional conditions:", ", ".join(args.condition))
         if args.skill_links:
             print("Skill documents:", report["skill_documents"], "Links:", report["skill_links_checked"])
         if args.node_bins:

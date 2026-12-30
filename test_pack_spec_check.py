@@ -184,6 +184,33 @@ class Packed(unittest.TestCase):
                          ["import-case", "not-exported", "import-missing"])
         self.assertEqual(result["findings"][0]["alternatives"], ["package/dist/Thing.js"])
 
+    def test_dual_exports(self):
+        self.need_node()
+        nested = {"import": "./*.mjs", "import!": "./bad", "require": "./*.cjs"}
+        self.write((scan.ROOT, {"exports": {"./*": [nested], "./hidden": {"import": "./a.mjs"}}}),
+                   ("package/a.mjs", b"throw new Error()"), ("package/A.cjs", b""))
+        args = ["--probe-import", "./a", "--probe-require", "./a", "--probe-require",
+                "./hidden", "--probe-require", "./b"]
+        result = json.loads(self.run_cli(1, *args, "--json"))
+        self.assertEqual(result["requires_checked"], 3)
+        self.assertEqual(result["imports_checked"], 1)
+        self.assertEqual([row["kind"] for row in result["findings"]],
+                         ["require-case", "not-exported", "require-missing"])
+        self.assertEqual(result["findings"][0]["alternatives"], ["package/A.cjs"])
+        self.assertEqual(result["findings"][2]["target"], "package/b.cjs")
+        self.run_cli(1, *args)
+
+    def test_require_priority(self):
+        self.need_node()
+        exports = {"development": "./dev", "import": "./esm", "default": "./ok", "require": "./bad"}
+        self.write((scan.ROOT, {"exports": exports}), ("package/ok", b"throw new Error()"))
+        args = ["--probe-require", "."]
+        self.run_cli(0, *args)
+        for name, path in [("development", "dev"), ("import", "esm")]:
+            result = json.loads(self.run_cli(1, *args, "--condition", name, "--json"))
+            self.assertEqual(result["findings"][0]["target"], "package/" + path)
+        self.run_cli(2, "--probe-require", "../escape")
+
     def test_condition_limits(self):
         self.write((scan.ROOT, {"exports": "./ok.js"}))
         self.run_cli(2, "--condition", "development")
